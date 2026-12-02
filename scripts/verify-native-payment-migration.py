@@ -76,8 +76,10 @@ def startup(engine, root, old=False):
             if state != "true":
                 break
             time.sleep(1)
-        raise RuntimeError("Application startup failed: " + run("docker", "logs", name)[-12000:])
+        logs = subprocess.run(["docker", "logs", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        raise RuntimeError("Application startup failed: " + logs.stdout[-12000:])
     finally:
+        subprocess.run(["docker", "stop", name], capture_output=True)
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         if engine == "sqlite":
             # The released image writes as root; return only this disposable
@@ -137,10 +139,12 @@ def main():
                         raise
                     time.sleep(1)
         with tempfile.TemporaryDirectory(prefix=PREFIX) as directory:
-            root = Path(directory)
-            root.chmod(0o777)
             for engine in ("sqlite", "mysql", "postgres"):
                 for upgrade in (False, True):
+                    # Keep each SQLite database together with its own WAL and shared-memory files.
+                    root = Path(directory) / (engine + ("-upgrade" if upgrade else "-fresh"))
+                    root.mkdir()
+                    root.chmod(0o777)
                     reset(engine, root)
                     before = {}
                     if upgrade:
