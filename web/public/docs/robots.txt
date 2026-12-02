@@ -1,3 +1,3 @@
 User-agent: *
 Allow: /
-Sitemap: http://linfeimodel.fivemiao.com:18080/docs/sitemap.xml
+Sitemap: https://nerioncloud.com/docs/sitemap.xml

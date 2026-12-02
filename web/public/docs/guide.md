@@ -8,16 +8,16 @@
 
 | 配置项 | 当前值 |
 | --- | --- |
-| 平台控制台 | `http://linfeimodel.fivemiao.com:18080` |
-| 当前测试 API 根地址 | `http://linfeimodel.fivemiao.com:18080` |
-| OpenAI 兼容客户端 Base URL | `http://linfeimodel.fivemiao.com:18080/v1` |
+| 平台控制台 | `https://nerioncloud.com` |
+| API 根地址 | `https://nerioncloud.com` |
+| OpenAI 兼容客户端 Base URL | `https://nerioncloud.com/v1` |
 | 模型发现 | `GET /v1/models` |
 | 文本对话 | `POST /v1/chat/completions` |
 | 请求编码 | UTF-8 JSON |
 | 普通响应 | `application/json` |
 | 流式响应 | `text/event-stream`（SSE，须确认模型支持） |
 
-当前公开入口使用 HTTP，请仅在受控测试中使用无敏感内容及测试凭据。正式业务接入应使用平台管理员提供、证书有效的 HTTPS 地址。不要自行把当前地址改为 HTTPS 后假定服务可用。
+平台控制台与 API 均通过 HTTPS 提供服务。
 
 直接发送 HTTP 请求时，把根地址与完整路径拼接，例如 `${BASE_URL}/v1/chat/completions`。客户端若已自动附加 `/chat/completions`，则配置带 `/v1` 的 Base URL。避免出现 `/v1/v1` 或把其他服务地址混入配置。
 
@@ -39,7 +39,7 @@ Content-Type: application/json
 以下 Bash 示例使用环境变量。`BASE_URL` 是不含 `/v1` 的根地址，`LFTECH_API_KEY` 从你自己的安全运行环境注入；不要把真实密钥复制进文档。
 
 ```bash
-export BASE_URL='http://linfeimodel.fivemiao.com:18080'
+export BASE_URL='https://nerioncloud.com'
 # 请在安全运行环境中注入 LFTECH_API_KEY
 curl --fail-with-body --show-error "${BASE_URL}/v1/models" \
   -H "Authorization: Bearer ${LFTECH_API_KEY}"
@@ -286,7 +286,7 @@ data: [DONE]
 
 以下示例使用 Python 标准库和 JavaScript 内置 fetch，避免绑定某个 SDK 版本。示例未使用真实平台 Key 实测。执行前在安全运行环境中配置 `BASE_URL`（站点根地址，不含 `/v1`）和 `LFTECH_API_KEY`，可选 `LFTECH_MODEL`。
 
-当前测试入口为 `http://linfeimodel.fivemiao.com:18080`；正式业务请改用管理员提供的有效 HTTPS 入口。
+以下示例使用正式 API 根地址 `https://nerioncloud.com`。
 
 ## Python：普通文本对话
 
