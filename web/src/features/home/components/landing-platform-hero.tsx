@@ -17,10 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
-import { ArrowUpRight } from 'lucide-react'
+import { ArrowUpRight, Mail, Phone } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Dialog } from '@/components/dialog'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
@@ -32,6 +33,9 @@ import { formatNumber } from '@/lib/format'
 import type { LandingCatalog } from '../hooks/use-landing-catalog'
 
 import '@/styles/ruiyuan-home-hero.css'
+
+const salesEmail = '2120303835@qq.com'
+const salesPhone = '18281131531'
 
 export function LandingPlatformHero(props: {
   catalog: LandingCatalog
@@ -80,9 +84,31 @@ export function LandingPlatformHero(props: {
                 {t('Use now')}
                 <ArrowUpRight aria-hidden='true' />
               </Button>
-              <Button variant='link' className='lf-inline-link' disabled>
-                {t('Contact sales')}
-              </Button>
+              <Dialog
+                title={t('Contact sales')}
+                contentClassName='sm:max-w-sm'
+                bodyClassName='grid gap-2'
+                trigger={
+                  <Button variant='link' className='lf-inline-link'>
+                    {t('Contact sales')}
+                  </Button>
+                }
+              >
+                <a
+                  className='hover:bg-muted flex min-h-11 items-center gap-3 rounded-md px-2 hover:underline'
+                  href={`mailto:${salesEmail}`}
+                >
+                  <Mail className='text-muted-foreground size-5' aria-hidden />
+                  {salesEmail}
+                </a>
+                <a
+                  className='hover:bg-muted flex min-h-11 items-center gap-3 rounded-md px-2 hover:underline'
+                  href={`tel:${salesPhone}`}
+                >
+                  <Phone className='text-muted-foreground size-5' aria-hidden />
+                  {salesPhone}
+                </a>
+              </Dialog>
             </div>
             <dl className='lf-ruiyuan-facts' aria-live='polite'>
               <div>

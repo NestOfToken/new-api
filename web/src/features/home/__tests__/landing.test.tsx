@@ -643,12 +643,21 @@ describe('enterprise homepage', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('keeps hero sales contact as a disabled placeholder without a destination', async () => {
+  it('opens the sales contacts from the hero and closes them with Escape', async () => {
+    const user = userEvent.setup()
     await renderHome()
-    const hero = screen.getByRole('region', { name: /More models\./ })
-    const sales = within(hero).getByRole('button', { name: 'Contact sales' })
-    expect(sales).toBeDisabled()
-    expect(sales).not.toHaveAttribute('href')
+    const sales = screen.getByRole('button', { name: 'Contact sales' })
+    await user.click(sales)
+    const dialog = await screen.findByRole('dialog', { name: 'Contact sales' })
+    expect(
+      within(dialog).getByRole('link', { name: '2120303835@qq.com' })
+    ).toHaveAttribute('href', 'mailto:2120303835@qq.com')
+    expect(
+      within(dialog).getByRole('link', { name: '18281131531' })
+    ).toHaveAttribute('href', 'tel:18281131531')
+    await user.keyboard('{Escape}')
+    await waitFor(() => expect(dialog).not.toBeInTheDocument())
+    expect(sales).toHaveFocus()
   })
 
   it('uses direct model square and API documentation links in the header', async () => {
