@@ -271,6 +271,31 @@ it('keeps legal-consent enforcement and sends the original password login contra
   expect(useAuthStore.getState().auth.user).toBeNull()
 })
 
+it.each(['/sign-in', '/sign-in?mode=register'])(
+  'requires fresh consent when terms are re-enabled on %s',
+  async (entry) => {
+    const status = {
+      register_enabled: true,
+      user_agreement_enabled: true,
+      github_oauth: true,
+    }
+    await renderSignIn(status, entry)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('checkbox'))
+    expect(screen.getByRole('checkbox')).toBeChecked()
+    expect(screen.getByRole('button', { name: /GitHub/ })).toBeEnabled()
+
+    client.setQueryData(['status'], {
+      ...status,
+      user_agreement_enabled: false,
+    })
+    await waitFor(() => expect(screen.queryByRole('checkbox')).toBeNull())
+    client.setQueryData(['status'], status)
+    expect(await screen.findByRole('checkbox')).not.toBeChecked()
+    expect(screen.getByRole('button', { name: /GitHub/ })).toBeDisabled()
+  }
+)
+
 it('preserves configured alternative login methods when password login and registration are disabled', async () => {
   await renderSignIn({
     password_login_enabled: false,
@@ -341,10 +366,11 @@ it('registers through the existing endpoint after consent and returns to login w
     screen.getByLabelText('Password', { exact: true }),
     'registration-password'
   )
-  await user.type(
-    screen.getByLabelText('Confirm password'),
-    'registration-password'
-  )
+  const confirmation = screen.getByLabelText('Confirm password')
+  expect(confirmation).toHaveAttribute('type', 'password')
+  expect(confirmation).toHaveAttribute('autocomplete', 'new-password')
+  await user.type(confirmation, 'registration-password')
+  expect(confirmation).toHaveAccessibleDescription('Passwords match')
   expect(screen.getByRole('button', { name: 'Create account' })).toBeDisabled()
   expect(post).not.toHaveBeenCalled()
   await user.click(screen.getByRole('checkbox'))

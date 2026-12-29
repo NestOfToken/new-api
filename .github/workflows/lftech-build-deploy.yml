@@ -77,6 +77,7 @@ jobs:
             go.sum
             relaykit/go.sum
             tokenkit/go.sum
+            pluginkit/go.sum
       - name: Check backend modules
         shell: bash
         run: |
@@ -86,6 +87,10 @@ jobs:
           go vet ./...
           (cd relaykit && go vet ./...)
           (cd tokenkit && go vet ./...)
+          # Manual rebuilds can still target releases from before pluginkit.
+          if [[ -f pluginkit/go.mod ]]; then
+            (cd pluginkit && go vet ./...)
+          fi
           make test
 
   frontend:

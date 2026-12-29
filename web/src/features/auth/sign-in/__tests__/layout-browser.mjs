@@ -65,6 +65,29 @@ const server = http.createServer(async (req, res) => {
     let data = {}
     if (url.pathname === '/api/setup') data = { status: true }
     if (url.pathname === '/api/status') data = fixtures
+    if (url.pathname === '/api/pricing') {
+      return res.end(
+        JSON.stringify({
+          success: true,
+          vendors: [
+            { id: 1, name: 'OpenAI' },
+            { id: 2, name: 'Anthropic' },
+          ],
+          data: [
+            {
+              model_name: 'gpt-4o',
+              vendor_id: 1,
+              supported_endpoint_types: ['openai'],
+            },
+            {
+              model_name: 'claude-sonnet',
+              vendor_id: 2,
+              supported_endpoint_types: ['anthropic'],
+            },
+          ],
+        })
+      )
+    }
     if (url.pathname === '/api/home_page_content') {
       if (holdHomeRefresh) {
         homeRefreshWaiting = true
@@ -179,7 +202,8 @@ await (async () => {
     })
   const evaluate = async (expression) => {
     const result = await send('Runtime.evaluate', {
-      expression,
+      expression:
+        typeof expression === 'function' ? `(${expression})()` : expression,
       returnByValue: true,
       awaitPromise: true,
     })
@@ -197,9 +221,13 @@ await (async () => {
     }
     const diagnostic = JSON.stringify({
       errors,
-      diagnostic: await evaluate(
-        `JSON.stringify({path:location.pathname,anchors:[...document.querySelectorAll('[data-lf-ribbon-anchor]')].map(e=>e.outerHTML.slice(0,240)),canvas:document.querySelector('.lf-public-ribbon-canvas')?.outerHTML})`
-      ),
+      diagnostic: await evaluate(() => ({
+        path: location.pathname,
+        surface: document.querySelector('[data-lf-public-surface]')?.dataset
+          .lfPublicSurface,
+        galaxy: document.querySelector('.or-galaxy')?.dataset,
+        moving: !!document.querySelector('.lf-public-galaxy-flight'),
+      })),
     })
     process.stderr.write(`${diagnostic}\n`)
     const shot = await send('Page.captureScreenshot', { format: 'png' })
@@ -240,89 +268,148 @@ await (async () => {
   await send('Page.addScriptToEvaluateOnNewDocument', {
     source: `localStorage.setItem('newapi:default:cache-version','default-v1');localStorage.setItem('i18nextLng','zhCN');window.__authTransitions=[];if(document.startViewTransition){const original=document.startViewTransition.bind(document);document.startViewTransition=(...args)=>{const t=original(...args);const item={ready:false,done:false,error:null};window.__authTransitions.push(item);t.ready.then(()=>item.ready=true,e=>item.error=String(e));t.finished.then(()=>item.done=true);return t}}`,
   })
+  // Record only public artwork frames. The login form is never snapshotted.
   await send('Page.addScriptToEvaluateOnNewDocument', {
-    source: `
-      window.__ribbonSample=null;
-      window.__ribbonBoundaryDifference=null;
-      const clear=CanvasRenderingContext2D.prototype.clearRect;
-      let draws=0;
-      CanvasRenderingContext2D.prototype.clearRect=function(...args){if(this.canvas.classList.contains('lf-public-ribbon-canvas'))draws++;return clear.apply(this,args)};
-      const raf=requestAnimationFrame;
-      window.__startReturnProbe=()=>{
-        window.__returnFrames=[];window.__watchReturn=true;
-        function record(){
-          if(!window.__watchReturn)return;
-          const surface=document.querySelector('[data-lf-public-surface]'),lane=document.querySelector('.lf-capabilities .lf-optical-lane'),canvas=document.querySelector('.lf-public-ribbon-canvas'),copy=document.querySelector('.lf-hero-copy');
-          const art=document.querySelector('[data-lf-public-surface=home] .lf-hero-art'),hero=document.querySelector('[data-lf-public-surface=home] .lf-hero');
-          window.__returnFrames.push({blank:!surface,double:!!lane&&!canvas.hidden&&getComputedStyle(lane).visibility==='visible',intro:copy?getComputedStyle(copy).animationName:null,scene:!!document.querySelector('.lf-public-outgoing')?.firstElementChild,layoutMoving:!!document.querySelector('.lf-public-outgoing')?.getAnimations().some(a=>a.playState==='running'&&a.effect.getKeyframes().some(k=>k.clipPath)),artWidth:art?.getBoundingClientRect().width,heroWidth:hero?.getBoundingClientRect().width,clientWidth:document.documentElement.clientWidth,clip:surface?getComputedStyle(surface).clipPath:null});
-          raf.call(window,record);
-        }
-        raf.call(window,record);
-      };
-      window.requestAnimationFrame=callback=>raf.call(window,time=>{
-        const before=draws,start=performance.now(),probe=window.__ribbonBoundaryProbe;
-        const stamp=probe&&probe.start!==null?probe.start+.00001:time;
-        callback(stamp);
-        if(draws>before&&probe&&document.querySelector('.lf-sign-in')){
-          const canvas=document.querySelector('.lf-public-ribbon-canvas');
-          const pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
-          if(probe.start===null){probe.start=stamp;probe.pixels=pixels;let top=canvas.height,bottom=0;for(let i=3;i<pixels.length;i+=4){if(pixels[i]>1){const y=Math.floor((i-3)/4/canvas.width);top=Math.min(top,y);bottom=Math.max(bottom,y)}}window.__ribbonOriginRange={top:top*innerHeight/canvas.height,bottom:bottom*innerHeight/canvas.height}}
-          else{let difference=0,total=0;for(let i=3;i<pixels.length;i+=4){difference+=Math.abs(pixels[i]-probe.pixels[i]);total+=probe.pixels[i]}window.__ribbonBoundaryDifference=difference/Math.max(1,total);window.__ribbonBoundaryProbe=null}
-        }
-        if(draws>before&&window.__ribbonSample)window.__ribbonSample.push({at:time,cost:performance.now()-start});
-      });`,
+    source: `(${function () {
+      window.galaxyDraws = 0
+      const clear = CanvasRenderingContext2D.prototype.clearRect
+      CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+        if (this.canvas.matches('.or-galaxy-back')) window.galaxyDraws++
+        return clear.apply(this, args)
+      }
+    }})()`,
   })
-  const sampleRibbon = () =>
-    evaluate(
-      `new Promise(resolve=>{window.__ribbonSample=[];const ticks=[];const end=performance.now()+1200;function tick(time){ticks.push(time);if(time<end){requestAnimationFrame(tick);return}const frames=window.__ribbonSample;window.__ribbonSample=null;const costs=frames.map(f=>f.cost).sort((a,b)=>a-b);resolve({frames:frames.length,refreshes:ticks.length,fps:frames.length*1000/(ticks.at(-1)-ticks[0]),p95DrawMs:costs[Math.floor(costs.length*.95)]??null})}requestAnimationFrame(tick)})`
+  const sampleGalaxy = async () => {
+    const sample = await evaluate(async () => {
+      let draws = window.galaxyDraws
+      let frames = 0
+      const refreshes = 12
+      for (let i = 0; i < refreshes; i++) {
+        await new Promise(requestAnimationFrame)
+        if (draws !== window.galaxyDraws) frames++
+        draws = window.galaxyDraws
+      }
+      return { frames, refreshes }
+    })
+    assert(
+      sample.frames >= sample.refreshes * 0.8,
+      'galaxy follows browser refreshes'
     )
+    return sample
+  }
+
+  const waitForGalaxy = async (mode) => {
+    await until(
+      `!!document.querySelector('[data-public-galaxy-anchor="${mode}"] .lf-public-galaxy-host:not([hidden]) .or-galaxy[data-ready=true]') && !document.querySelector('.lf-public-galaxy-flight')`,
+      `live galaxy settled on ${mode}`
+    )
+    await settle()
+    assert.equal(
+      await evaluate(
+        () => document.querySelectorAll('.lf-public-galaxy-host').length
+      ),
+      1
+    )
+  }
+  const startFlightProbe = () =>
+    evaluate(() => {
+      const canvas = document.querySelector('.or-galaxy-back')
+      const frames = []
+      window.flightFrames = frames
+      let draws = window.galaxyDraws
+      function record() {
+        if (window.flightFrames !== frames) return
+        const flight = document.querySelector(
+          '.lf-public-galaxy-flight[data-moving]'
+        )
+        const home = document.querySelector('.lf-ruiyuan-opening')
+        const host = document.querySelector('.lf-public-galaxy-host')
+        frames.push({
+          moving: !!flight,
+          drawn: window.galaxyDraws !== draws,
+          center: host?.style.getPropertyValue('--lf-core-x'),
+          singleScene:
+            canvas.isConnected &&
+            document.querySelectorAll('.or-galaxy-back').length === 1,
+          fallbackHidden:
+            getComputedStyle(
+              document.querySelector('.lf-shared-scene-fallback')
+            ).visibility === 'hidden',
+          visible: !!document.querySelector('[data-lf-public-surface]'),
+          inert: !flight || (flight.inert && host.inert),
+          width: home?.getBoundingClientRect().width,
+          clip: home?.closest('.lf-home')?.style.clipPath,
+          credentialFields:
+            !home || !!document.querySelector('input[type=password]'),
+        })
+        draws = window.galaxyDraws
+        requestAnimationFrame(record)
+      }
+      record()
+    })
+  const finishFlightProbe = async (mode) => {
+    await waitForGalaxy(mode)
+    const frames = await evaluate(() => {
+      const observations = window.flightFrames
+      window.flightFrames = null
+      return observations
+    })
+    const flight = frames.filter((frame) => frame.moving)
+    assert(
+      new Set(flight.map((frame) => frame.center)).size >= 3,
+      'the galaxy travels through intermediate positions'
+    )
+    assert(
+      flight.filter((frame) => frame.drawn).length >= flight.length * 0.8,
+      'the galaxy continues drawing throughout the transfer'
+    )
+    assert(
+      frames.every(
+        (frame) =>
+          frame.singleScene &&
+          frame.fallbackHidden &&
+          frame.visible &&
+          frame.inert
+      ),
+      'one live scene stays visible and inert while moving'
+    )
+    const home = frames.filter((frame) => frame.width !== undefined)
+    assert(
+      home.every((frame) => !frame.credentialFields && !frame.clip),
+      'no credential fields or clipping on the home surface'
+    )
+    assert(
+      home.every((frame) => Math.abs(frame.width - home[0].width) < 1),
+      'the home background does not resize during transfer'
+    )
+    assert(
+      await evaluate(
+        () => document.querySelector('.or-galaxy-back') === window.homeCanvas
+      ),
+      'the original canvas stays mounted'
+    )
+    assert.deepEqual(
+      await evaluate(() => window.__authTransitions),
+      [],
+      'no browser snapshot of the login form'
+    )
+    return {
+      frames: frames.length,
+      movingFrames: flight.length,
+      homeWidth: home[0]?.width,
+    }
+  }
+
   await send('Page.navigate', { url: `${origin}/` })
-  await until(`!!document.querySelector('.lf-hero')`, 'homepage')
-  await settle()
-  const cssTimeBefore = await evaluate(
-    `Number(document.querySelector('.lf-capabilities .lf-optical-track').getAnimations()[0].currentTime)`
-  )
-  const homePerformance = await sampleRibbon()
-  assert(
-    (await evaluate(
-      `Number(document.querySelector('.lf-capabilities .lf-optical-track').getAnimations()[0].currentTime)`
-    )) > cssTimeBefore,
-    'the original heading ribbon continues flowing on home'
-  )
-  const homeRibbonVisible = await evaluate(
-    `(()=>{const lane=document.querySelector('.lf-capabilities .lf-optical-lane');return getComputedStyle(lane).visibility==='visible'})()`
-  )
-  assert.equal(
-    await evaluate(`document.querySelector('.lf-public-ribbon-canvas').hidden`),
-    true,
-    'homepage has no added ribbon in front of the hero background'
-  )
-  assert.equal(
-    await evaluate(
-      `document.querySelector('[data-lf-ribbon-anchor]')?.closest('section')?.id`
-    ),
-    'models',
-    'the existing models heading ribbon supplies the transition origin'
-  )
+  await until(`!!document.querySelector('.lf-ruiyuan-hero')`, 'homepage')
+  await waitForGalaxy('home')
+  await evaluate(() => {
+    window.homeCanvas = document.querySelector('.or-galaxy-back')
+  })
+  const homePerformance = await sampleGalaxy()
   const homepageOpacity = await evaluate(
-    `getComputedStyle(document.querySelector('.lf-hero-art')).opacity`
-  )
-  const ribbonAppearance = await evaluate(
-    `(()=>{const hero=getComputedStyle(document.querySelector('.lf-public-ribbon-canvas')),reference=getComputedStyle(document.querySelector('.lf-capabilities .lf-optical-light'));return {duration:hero.getPropertyValue('--flow-duration').trim(),referenceDuration:reference.getPropertyValue('--flow-duration').trim(),colors:['a','b','c','d','e'].map(key=>hero.getPropertyValue('--ribbon-color-'+key).trim()),referenceColors:['a','b','c','d','e'].map(key=>reference.getPropertyValue('--ribbon-color-'+key).trim())}})()`
-  )
-  assert.equal(
-    ribbonAppearance.duration,
-    ribbonAppearance.referenceDuration,
-    'hero and reference ribbons share the same flow period'
-  )
-  assert(
-    ribbonAppearance.colors.every(Boolean),
-    'hero ribbon uses the shared translucent material'
-  )
-  assert.deepEqual(
-    ribbonAppearance.colors,
-    ribbonAppearance.referenceColors,
-    'hero and lower ribbon use the same colors'
+    () =>
+      getComputedStyle(document.querySelector('.lf-ruiyuan-opening')).opacity
   )
   await screenshot('homepage')
   assert.equal(
@@ -331,12 +418,6 @@ await (async () => {
     ),
     1,
     'the homepage has one visible unified authentication entry'
-  )
-  const sourceBounds = await evaluate(
-    `document.querySelector('.lf-capabilities [data-lf-ribbon-anchor]').getBoundingClientRect().toJSON()`
-  )
-  await evaluate(
-    `window.__originalHome=document.querySelector('[data-lf-public-surface=home]');true`
   )
   await evaluate(`document.querySelector('a[href="/sign-in"]').click()`)
   for (let i = 0; i < 100 && !refreshWaiting; i++) await delay(30)
@@ -350,48 +431,10 @@ await (async () => {
     'form must not mount before guard resolution'
   )
   holdRefresh = false
-  await evaluate(`window.__ribbonBoundaryProbe={start:null,pixels:null}`)
+  await startFlightProbe()
   releaseRefresh()
   await until(`!!document.querySelector('.lf-sign-in')`, 'sign-in after guard')
-  await until(
-    `document.querySelector('.lf-sign-in-art')?.dataset.ribbonReady==='true'`,
-    'live ribbon'
-  )
-  assert(
-    await evaluate(
-      `document.querySelector('.lf-public-outgoing')?.firstElementChild===window.__originalHome`
-    ),
-    'the outgoing homepage remains visible while the login layout unfolds'
-  )
-  assert(
-    await evaluate(
-      `document.querySelector('[data-lf-public-surface=sign-in]').getAnimations().some(a=>a.effect.getKeyframes().some(k=>k.clipPath))`
-    ),
-    'the whole login surface transitions rather than switching instantly'
-  )
-  await until(`window.__ribbonBoundaryDifference!==null`, 'first fold frames')
-  const enteringCapture = await send('Page.captureScreenshot', {
-    format: 'png',
-  })
-  await fs.writeFile(
-    path.join(review, 'enter-page-mid.png'),
-    Buffer.from(enteringCapture.data, 'base64')
-  )
-  const transitionPerformance = await sampleRibbon()
-  const originRange = await evaluate(`window.__ribbonOriginRange`)
-  assert(
-    originRange.top >= sourceBounds.top - 1 &&
-      originRange.bottom <= sourceBounds.bottom + 1,
-    'the first transition frame comes from the original heading ribbon position'
-  )
-  const materialBoundaryDifference = await evaluate(
-    `window.__ribbonBoundaryDifference`
-  )
-  assert(
-    materialBoundaryDifference !== null && materialBoundaryDifference < 0.08,
-    'the material does not pop when the wave starts folding'
-  )
-  await settle()
+  const entrance = await finishFlightProbe('sign-in')
   let dimensions = await geometry()
   assert(
     dimensions.panel.left >= dimensions.art.right - 1,
@@ -406,41 +449,20 @@ await (async () => {
     'none',
     'credential form must not be captured in a root snapshot'
   )
-  const loginPerformance = await sampleRibbon()
-  process.stdout.write(
-    `${JSON.stringify({ homeRibbonVisible, homePerformance, loginPerformance })}\n`
-  )
-  assert(
-    homeRibbonVisible,
-    'homepage ribbon is visible before the first login click'
-  )
-  assert.equal(
-    homePerformance.frames,
-    0,
-    'homepage uses its existing CSS ribbon without extra canvas drawing'
-  )
-  assert(
-    loginPerformance.frames >= loginPerformance.refreshes * 0.8,
-    'ribbon draws on browser refreshes without a 30fps cap'
-  )
-  assert(
-    transitionPerformance.frames >= transitionPerformance.refreshes * 0.8,
-    'the home-to-login morph also draws on browser refreshes'
-  )
+  const loginPerformance = await sampleGalaxy()
   await evaluate(`document.querySelector('.lf-ribbon-playback').click()`)
-  await screenshot('desktop')
-  const transitions = await evaluate(`window.__authTransitions`)
-  assert(transitions.length >= 1, 'shared element transition must run')
-  assert.equal(transitions[0].error, null, 'shared names must not collide')
-  const firstPixels = await evaluate(
-    `document.querySelector('canvas.lf-public-ribbon-canvas').toDataURL()`
+  await until(
+    `document.querySelector('.or-galaxy')?.dataset.playing==='false'`,
+    'paused artwork'
   )
-  await delay(100)
-  assert.equal(
-    await evaluate(
-      `document.querySelector('canvas.lf-public-ribbon-canvas').toDataURL()`
-    ),
-    firstPixels,
+  await screenshot('desktop')
+  assert(
+    await evaluate(async () => {
+      const canvas = document.querySelector('.or-galaxy-back')
+      const first = canvas.toDataURL()
+      for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame)
+      return first === canvas.toDataURL()
+    }),
     'pause stops the rendered artwork'
   )
   await evaluate(
@@ -467,6 +489,12 @@ await (async () => {
     ),
     'new-password'
   )
+  assert.equal(
+    await evaluate(
+      () => document.querySelector('input[name=confirmPassword]').autocomplete
+    ),
+    'new-password'
+  )
   await screenshot('desktop-register')
   await evaluate(
     `document.querySelectorAll('.lf-auth-tabs [role=tab]')[0].click()`
@@ -477,29 +505,13 @@ await (async () => {
   )
 
   holdHomeRefresh = true
-  await evaluate(
-    `window.__originalSignIn=document.querySelector('[data-lf-public-surface=sign-in]');document.querySelector('input[name=username]').value='local-preview-user';document.querySelector('input[name=password]').value='local-preview-password';true`
-  )
-  await evaluate(`window.__startReturnProbe()`)
-  // Observe the synchronous cleanup as well as painted frames: the outgoing
-  // page can otherwise hide a one-frame fallback flash before the RAF probe.
-  await evaluate(`(()=>{
-    const art=document.querySelector('.lf-sign-in-art');
-    const fallback=art.querySelector('.lf-sign-in-fallback');
-    window.__fallbackCleanup=[];
-    Object.defineProperty(art,'dataset',{value:new Proxy(art.dataset,{
-      get:(target,key)=>Reflect.get(target,key,target),
-      set:(target,key,value)=>Reflect.set(target,key,value,target),
-      deleteProperty(target,key){
-        const result=Reflect.deleteProperty(target,key);
-        if(key==='ribbonReady') window.__fallbackCleanup.push({
-          connected:art.isConnected,
-          visibility:getComputedStyle(fallback).visibility
-        });
-        return result;
-      }
-    })});
-  })()`)
+  await evaluate(() => {
+    document.querySelector('.lf-ribbon-playback').click()
+    document.querySelector('input[name=username]').value = 'local-preview-user'
+    document.querySelector('input[name=password]').value =
+      'local-preview-password'
+  })
+  await startFlightProbe()
   await evaluate(`document.querySelector('.lf-sign-in-back').click()`)
   for (let i = 0; i < 100 && !homeRefreshWaiting; i++) await delay(20)
   assert(
@@ -507,152 +519,47 @@ await (async () => {
     'returning home starts a background content refresh'
   )
   assert(
-    await evaluate(`!!document.querySelector('.lf-hero')`),
-    'returning home keeps the cached page visible while its refresh is pending'
+    await evaluate(`!!document.querySelector('.lf-ruiyuan-hero')`),
+    'the cached homepage stays visible during refresh'
   )
-  assert(
+  assert.equal(
     await evaluate(
-      `document.querySelector('.lf-public-outgoing').firstElementChild===window.__originalSignIn`
+      () =>
+        document.querySelectorAll('.lf-sign-in, input[type=password]').length
     ),
-    'the actual exiting login layout remains during the reverse reveal'
-  )
-  assert(
-    await evaluate(`document.querySelector('.lf-public-outgoing').inert`),
-    'the exiting form is inert'
-  )
-  assert.deepEqual(
-    await evaluate(
-      `window.__fallbackCleanup.filter(sample=>sample.connected && sample.visibility==='visible')`
-    ),
-    [],
-    'returning home never reveals the fallback image during live login cleanup'
-  )
-  assert(
-    await evaluate(
-      `[...document.querySelectorAll('.lf-public-outgoing input:not([type=checkbox]):not([type=radio])')].every(input=>input.value==='')`
-    ),
-    'the exiting form retains no entered values'
-  )
-  const returningCapture = await send('Page.captureScreenshot', {
-    format: 'png',
-  })
-  await fs.writeFile(
-    path.join(review, 'return-page-mid.png'),
-    Buffer.from(returningCapture.data, 'base64')
+    0,
+    'no outgoing password form remains in the document'
   )
   holdHomeRefresh = false
   releaseHomeRefresh()
-  await until(`!!document.querySelector('.lf-hero')`, 'reverse transition')
-  await settle()
-  await until(
-    `document.querySelector('.lf-public-ribbon-canvas').hidden && getComputedStyle(document.querySelector('.lf-capabilities .lf-optical-lane')).visibility==='visible'`,
-    'reverse animation rejoins the existing CSS ribbon'
-  )
+  const returnHome = await finishFlightProbe('home')
   assert.equal(
     await evaluate(
-      `document.querySelector('.lf-public-outgoing').childElementCount`
+      () =>
+        getComputedStyle(document.querySelector('.lf-ruiyuan-opening')).opacity
     ),
-    0,
-    'the exiting page is discarded when the transition completes'
+    homepageOpacity
   )
-  assert.equal(
-    await evaluate(
-      `getComputedStyle(document.querySelector('[data-lf-public-surface=home]')).clipPath`
-    ),
-    'none',
-    'the restored homepage has no leftover clipping'
-  )
-  const returnFrames = await evaluate(
-    `(()=>{window.__watchReturn=false;return window.__returnFrames})()`
-  )
-  const backgroundGeometry = returnFrames.filter(
-    (frame) => frame.artWidth !== undefined
-  )
-  await fs.writeFile(
-    path.join(review, 'return-background-geometry.json'),
-    JSON.stringify(backgroundGeometry, null, 2)
-  )
-  const finalBackground = await evaluate(
-    `(()=>{const art=document.querySelector('.lf-hero-art'),hero=document.querySelector('.lf-hero');return {artWidth:art.getBoundingClientRect().width,heroWidth:hero.getBoundingClientRect().width,clientWidth:document.documentElement.clientWidth}})()`
-  )
-  process.stdout.write(
-    `${JSON.stringify({ finalBackground, widths: [...new Set(backgroundGeometry.map((frame) => frame.artWidth))], heroWidths: [...new Set(backgroundGeometry.map((frame) => frame.heroWidth))], clientWidths: [...new Set(backgroundGeometry.map((frame) => frame.clientWidth))] })}\n`
-  )
-  assert(
-    backgroundGeometry.every(
-      (frame) => Math.abs(frame.artWidth - finalBackground.artWidth) < 1
-    ),
-    'homepage background keeps its final width throughout the reverse transition'
-  )
-  assert(
-    backgroundGeometry.every((frame) => frame.clip === 'none'),
-    'the returning homepage background is painted at full width without a temporary clipping context'
-  )
-  assert(
-    returnFrames.filter((frame) => frame.scene && frame.layoutMoving).length >=
-      3,
-    'the reverse transition contains intermediate whole-page layouts'
-  )
-  assert(
-    returnFrames.every((frame) => !frame.blank),
-    'return frames do not pass through a loading or blank surface'
-  )
-  assert(
-    returnFrames.every((frame) => !frame.double),
-    'CSS and canvas ribbons do not overlap during return'
-  )
-  assert(
-    returnFrames
-      .filter((frame) => frame.intro !== null)
-      .every((frame) => frame.intro === 'none'),
-    'returning home does not restart its separate entrance animation'
-  )
-  assert(
-    (await evaluate(
-      `Number(document.querySelector('.lf-capabilities .lf-optical-track').getAnimations()[0].currentTime)`
-    )) > 1000,
-    'returning home preserves the ribbon phase instead of restarting its clock'
-  )
-  assert.equal(
-    await evaluate(
-      `getComputedStyle(document.querySelector('.lf-hero-art')).opacity`
-    ),
-    homepageOpacity,
-    'homepage opacity remains unchanged'
-  )
-  const resumedClock = await evaluate(
-    `Number(document.querySelector('.lf-capabilities .lf-optical-track').getAnimations()[0].currentTime)`
-  )
-  await until(
-    `Number(document.querySelector('.lf-capabilities .lf-optical-track').getAnimations()[0].currentTime)>${resumedClock + 120}`,
-    'the original CSS ribbon resumes after the handoff'
-  )
-  const beforeScrollClock = await evaluate(
-    `Number(document.querySelector('.lf-capabilities .lf-optical-track').getAnimations()[0].currentTime)`
-  )
+  await sampleGalaxy()
   await evaluate('window.scrollTo(0,600)')
   await until('window.scrollY===600', 'home scroll')
-  assert(
-    (await evaluate(
-      `Number(document.querySelector('.lf-capabilities .lf-optical-track').getAnimations()[0].currentTime)`
-    )) >= beforeScrollClock,
-    'scrolling after handoff does not rewind the original ribbon'
-  )
   await evaluate(`document.querySelector('a[href="/sign-in"]').click()`)
   await until(
     `!!document.querySelector('.lf-sign-in')`,
     'sign-in from middle of homepage'
   )
-  await settle()
+  await waitForGalaxy('sign-in')
   await evaluate('history.back()')
   await until(
-    `!!document.querySelector('.lf-hero')&&window.scrollY===600`,
+    `!!document.querySelector('.lf-ruiyuan-hero')&&window.scrollY===600`,
     'homepage scroll restored'
   )
-  await settle()
+  await waitForGalaxy('home')
+  await evaluate('window.scrollTo(0, 0)')
+  await until('window.scrollY === 0', 'hero visible again')
   await evaluate(`document.querySelector('a[href="/sign-in"]').click()`)
   await until(
-    `!!document.querySelector('[data-lf-public-surface=sign-in][data-lf-surface-entering=true]')`,
+    `!!document.querySelector('.lf-public-galaxy-flight[data-moving] .lf-public-galaxy-host[data-mode="sign-in"]')`,
     'interruptible login entrance'
   )
   await evaluate('history.back()')
@@ -660,13 +567,14 @@ await (async () => {
     `!!document.querySelector('[data-lf-public-surface=home]')`,
     'return during entrance'
   )
-  await settle()
+  await waitForGalaxy('home')
   assert.equal(
     await evaluate(
-      `document.querySelector('.lf-public-outgoing').childElementCount`
+      () =>
+        document.querySelectorAll('.lf-sign-in, input[type=password]').length
     ),
     0,
-    'interrupting the transition leaves no retained page'
+    'interrupted transition leaves no retained form'
   )
   assert.equal(
     await evaluate(
@@ -691,11 +599,7 @@ await (async () => {
     `document.querySelectorAll('.lf-auth-tabs [role=tab]')[0].click()`
   )
   await until(`!!document.querySelector('.lf-sign-in')`, 'direct login')
-  await until(
-    `document.querySelector('.lf-sign-in-art')?.dataset.ribbonReady==='true'`,
-    'direct login ribbon'
-  )
-  await settle()
+  await waitForGalaxy('sign-in')
   await evaluate(`document.querySelector('.lf-ribbon-playback').click()`)
   for (const width of [390, 320]) {
     await send('Emulation.setDeviceMetricsOverride', {
@@ -711,12 +615,18 @@ await (async () => {
       dimensions.panel.top >= dimensions.art.bottom - 1,
       'mobile stacks artwork above form'
     )
-    const artBottom = await evaluate(
-      `(()=>{const canvas=document.querySelector('.lf-public-ribbon-canvas'),pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;let bottom=0;for(let index=3;index<pixels.length;index+=4){if(pixels[index]>1)bottom=Math.floor((index-3)/4/canvas.width)}return bottom*innerHeight/canvas.height})()`
-    )
     assert(
-      artBottom <= dimensions.art.bottom + 1,
-      'resized ribbon stays above the mobile login form'
+      await evaluate(() => {
+        const art = document.querySelector('.lf-sign-in-art')
+        return (
+          art.contains(document.querySelector('.or-galaxy-back')) &&
+          getComputedStyle(art).overflowY === 'clip' &&
+          document.querySelector('.lf-sign-in-galaxy').getBoundingClientRect()
+            .bottom <=
+            art.getBoundingClientRect().bottom + 1
+        )
+      }),
+      'resized galaxy stays above the mobile login form'
     )
     await screenshot(width === 390 ? 'mobile' : 'mobile-320')
     await evaluate(
@@ -748,7 +658,7 @@ await (async () => {
   }
   await send('Emulation.setCPUThrottlingRate', { rate: 4 })
   await evaluate(`document.querySelector('.lf-ribbon-playback').click()`)
-  const throttledMobilePerformance = await sampleRibbon()
+  const throttledMobilePerformance = await sampleGalaxy()
   await evaluate(`document.querySelector('.lf-ribbon-playback').click()`)
   await send('Emulation.setCPUThrottlingRate', { rate: 1 })
   await evaluate(`document.querySelector('.lf-sign-in-back').click()`)
@@ -757,14 +667,14 @@ await (async () => {
     'mobile background return'
   )
   const mobileBackgroundDuring = await evaluate(
-    `(()=>{const home=document.querySelector('[data-lf-public-surface=home]');return {width:home.querySelector('.lf-hero-art').getBoundingClientRect().width,clip:getComputedStyle(home).clipPath}})()`
+    `(()=>{const home=document.querySelector('[data-lf-public-surface=home]');return {width:home.querySelector('.lf-ruiyuan-opening').getBoundingClientRect().width,clip:getComputedStyle(home).clipPath}})()`
   )
   assert.equal(
     mobileBackgroundDuring.clip,
     'none',
     'mobile homepage background also avoids a temporary clipping context'
   )
-  await settle()
+  await waitForGalaxy('home')
   assert.equal(
     await evaluate(
       `[...document.querySelectorAll('header a[href="/sign-in"], header a[href="/sign-up"]')].filter(link=>link.getClientRects().length>0).length`
@@ -776,17 +686,13 @@ await (async () => {
   assert(
     Math.abs(
       (await evaluate(
-        `document.querySelector('[data-lf-public-surface=home] .lf-hero-art').getBoundingClientRect().width`
+        `document.querySelector('[data-lf-public-surface=home] .lf-ruiyuan-opening').getBoundingClientRect().width`
       )) - mobileBackgroundDuring.width
     ) < 1,
     'mobile background keeps the same width after the reveal finishes'
   )
   await send('Page.navigate', { url: `${origin}/sign-in?redirect=%2Fpricing` })
-  await until(
-    `document.querySelector('.lf-sign-in-art')?.dataset.ribbonReady==='true'`,
-    'login after mobile return'
-  )
-  await settle()
+  await waitForGalaxy('sign-in')
   await evaluate(`document.querySelector('.lf-ribbon-playback').click()`)
   await send('Emulation.setDeviceMetricsOverride', {
     width: 1440,
@@ -822,10 +728,12 @@ await (async () => {
   )
   assert.equal(
     await evaluate(
-      `document.querySelector('.lf-public-outgoing').childElementCount`
+      () =>
+        document.querySelectorAll('.lf-sign-in, .lf-public-galaxy-flight')
+          .length
     ),
     0,
-    'reduced motion retains no exiting layout'
+    'reduced motion retains no exiting layout or transfer'
   )
   await send('Page.navigate', { url: `${origin}/sign-in?redirect=%2Fpricing` })
   await until(
@@ -850,7 +758,7 @@ await (async () => {
   })
   await send('Page.reload')
   await until(
-    `!!document.querySelector('.lf-sign-in')`,
+    `!!document.querySelector('.lf-sign-in') && document.querySelector('.lf-sign-in-panel').textContent.includes('GitHub')`,
     'alternative login layout'
   )
   await settle()
@@ -890,53 +798,21 @@ await (async () => {
   const result = {
     result: 'passed',
     homepageOpacity,
-    ribbonAppearance,
-    materialBoundaryDifference,
-    backgroundWidths: {
-      during: [...new Set(backgroundGeometry.map((frame) => frame.artWidth))],
-      after: finalBackground.artWidth,
-      mobile: mobileBackgroundDuring.width,
-    },
-    sourceBounds,
-    originRange,
-    returnFrameChecks: {
-      pageLayoutFrames: returnFrames.filter(
-        (frame) => frame.scene && frame.layoutMoving
-      ).length,
-      frames: returnFrames.length,
-      loading: returnFrames.filter((frame) => frame.blank).length,
-      doubledRibbon: returnFrames.filter((frame) => frame.double).length,
-      repeatedIntro: returnFrames.filter(
-        (frame) => frame.intro !== null && frame.intro !== 'none'
-      ).length,
-    },
+    entrance,
+    returnHome,
     homePerformance,
     loginPerformance,
-    transitionPerformance,
     throttledMobilePerformance,
-    transitions,
     checks: [
-      'one visible homepage authentication entry on desktop and mobile',
-      'login and registration share the same artwork and route',
-      'legacy registration preserves redirect and affiliate code',
-      'registration fits desktop and 390/320 mobile widths',
-      'translated mobile authentication entry stays within the header',
+      'one visible authentication entry in the desktop and mobile headers',
       'real route guard precedes form mount',
-      'continuous ribbon and shared public elements',
-      'existing models heading ribbon supplies the transition origin',
-      'no added hero ribbon or steady homepage canvas drawing',
-      'returning home rejoins the CSS ribbon without restarting its clock',
-      'steady and morph drawing follow browser refreshes',
-      'unchanged homepage opacity',
-      'reverse transition and scroll restoration',
-      'bidirectional whole-page reveal retains and clears the actual exiting DOM',
-      'desktop and mobile homepage backgrounds keep their final width without incoming clipping',
-      'browser back during entrance cancels and cleans the old transition',
-      'exiting form is inert, sanitized, and never cloned or snapshotted',
-      'direct link redirect retained',
-      'desktop, mobile 390/320, dark, reduced motion, alternative methods',
-      'resized artwork remains inside the mobile art region',
-      'pause stops frames',
+      'one live galaxy moves between home and login without exposing the fallback',
+      'the scene follows refreshes and playback can be paused',
+      'the form unmounts without a native view transition snapshot',
+      'return and interrupted navigation preserve the home background and scroll position',
+      'legacy registration preserves redirect and affiliate code',
+      'login and registration share one route and artwork at desktop, 390 and 320 widths',
+      'dark theme, reduced motion, mobile alternatives and French header fit',
       'no runtime exceptions',
     ],
     screenshots: review,

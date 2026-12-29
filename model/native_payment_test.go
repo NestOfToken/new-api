@@ -214,6 +214,18 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, NativePaymentPaid, paid.PaymentState)
 			assert.Equal(t, NativeFulfillmentPending, paid.FulfillmentState)
 
+			previousThreshold := common.QuotaRemindThreshold
+			common.QuotaRemindThreshold = order.CreditQuota
+			t.Cleanup(func() {
+				common.QuotaRemindThreshold = previousThreshold
+				common.RedisEnabled = false
+				require.NoError(t, ClearWalletQuotaReminder(user.Id))
+			})
+			require.NoError(t, ClearWalletQuotaReminder(user.Id))
+			due, err := ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			require.True(t, due)
+
 			var wg sync.WaitGroup
 			errors := make(chan error, 2)
 			for range 2 {
@@ -227,6 +239,10 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			quota, err := GetUserQuota(user.Id, true)
 			require.NoError(t, err)
 			assert.Equal(t, order.CreditQuota, quota)
+			require.NoError(t, DecreaseUserQuota(user.Id, 1, false))
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.True(t, due, "a top-up reaching the threshold must rearm the next low-balance reminder")
 			topup := GetTopUpByTradeNo(order.TradeNo)
 			require.NotNil(t, topup)
 			assert.Equal(t, common.TopUpStatusSuccess, topup.Status)
@@ -247,15 +263,23 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			// Delivery failure preserves payment, rolls back quota and can recover.
 			require.NoError(t, MarkNativePaymentPaid(nativePaymentTestEvidence(other)))
 			require.NoError(t, db.Model(&user).Update("quota", common.MaxWalletQuota).Error)
+			require.NoError(t, FulfillNativePayment(order.TradeNo))
 			assert.ErrorIs(t, FulfillNativePayment(other.TradeNo), ErrTopUpQuotaLimitExceeded)
 			other, err = GetNativePaymentOrder(other.TradeNo, user.Id)
 			require.NoError(t, err)
 			assert.Equal(t, NativePaymentPaid, other.PaymentState)
 			assert.Equal(t, NativeFulfillmentPending, other.FulfillmentState)
 			require.NoError(t, db.Model(&user).Updates(map[string]any{"quota": 0, "status": common.UserStatusDisabled}).Error)
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.False(t, due, "replayed and failed deliveries must leave an existing reminder in place")
 			assert.ErrorIs(t, FulfillNativePayment(other.TradeNo), ErrNativePaymentInvalid)
 			require.NoError(t, db.Model(&user).Update("status", common.UserStatusEnabled).Error)
+			common.QuotaRemindThreshold = other.CreditQuota + 1
 			require.NoError(t, FulfillNativePayment(other.TradeNo))
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.False(t, due, "a top-up below the threshold must not rearm the reminder")
 
 			plan := SubscriptionPlan{Title: "Snapshot plan", PriceAmount: 12, Currency: "USD", CNYPriceCents: 8800, DurationUnit: SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 500, MaxPurchasePerUser: 1, QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 60}
 			require.NoError(t, db.Create(&plan).Error)

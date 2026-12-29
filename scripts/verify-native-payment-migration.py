@@ -1,6 +1,7 @@
 """Exercise real application startup against disposable database fixtures only."""
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -9,7 +10,7 @@ import time
 import urllib.request
 
 
-# The last deployed application, rather than a reconstructed subset of its schema.
+# Preserve coverage of upgrades from the release before native payments.
 BASELINE = "exlau/lftech-newapi@sha256:ce826b334aeba46c202bbff115c0a885e1b3d73fbb80b7091fce5538ec40dba7"
 CANDIDATE = Path(os.environ["NATIVE_PAYMENT_CANDIDATE"]).resolve()
 PREFIX = "native-payment-startup-"
@@ -21,7 +22,7 @@ def run(*args, input=None):
 
 def sql(engine, root, database, statement):
     if engine == "sqlite":
-        with sqlite3.connect(root / "main.db") as connection:
+        with closing(sqlite3.connect(root / "main.db")) as connection, connection:
             cursor = connection.execute(statement)
             return cursor.fetchall() if cursor.description else []
     if engine == "mysql":
@@ -76,8 +77,10 @@ def startup(engine, root, old=False):
             if state != "true":
                 break
             time.sleep(1)
-        raise RuntimeError("Application startup failed: " + run("docker", "logs", name)[-12000:])
+        logs = subprocess.run(["docker", "logs", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        raise RuntimeError("Application startup failed: " + logs.stdout[-12000:])
     finally:
+        subprocess.run(["docker", "stop", name], capture_output=True)
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         if engine == "sqlite":
             # The released image writes as root; return only this disposable
@@ -86,11 +89,7 @@ def startup(engine, root, old=False):
                 "--entrypoint", "chown", BASELINE, "-R", f"{os.getuid()}:{os.getgid()}", "/fixture")
 
 
-def reset(engine, root):
-    if engine == "sqlite":
-        for name in ("main.db", "logs.db"):
-            (root / name).unlink(missing_ok=True)
-        return
+def reset_server_databases(engine):
     for database in ("main", "logs"):
         if engine == "mysql":
             run("docker", "exec", "-i", PREFIX + engine, "mysql", "-uroot", "-pstartup-fixture-only",
@@ -130,18 +129,21 @@ def main():
         for engine in ("mysql", "postgres"):
             for attempt in range(120):
                 try:
-                    reset(engine, Path("."))
+                    reset_server_databases(engine)
                     break
                 except subprocess.CalledProcessError:
                     if attempt == 119:
                         raise
                     time.sleep(1)
         with tempfile.TemporaryDirectory(prefix=PREFIX) as directory:
-            root = Path(directory)
-            root.chmod(0o777)
             for engine in ("sqlite", "mysql", "postgres"):
                 for upgrade in (False, True):
-                    reset(engine, root)
+                    # Keep each SQLite database together with its own WAL and shared-memory files.
+                    root = Path(directory) / (engine + ("-upgrade" if upgrade else "-fresh"))
+                    root.mkdir()
+                    root.chmod(0o777)
+                    if engine != "sqlite":
+                        reset_server_databases(engine)
                     before = {}
                     if upgrade:
                         startup(engine, root, old=True)
