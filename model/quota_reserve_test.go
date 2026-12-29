@@ -138,6 +138,43 @@ func TestRedisBatchReserveNeverFallsBackToStaleDatabaseBalance(t *testing.T) {
 	assert.Equal(t, 7, reloadedToken.UsedQuota)
 }
 
+func TestWalletDebitWithCachedBalance(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		native        bool
+		batch         bool
+		dbBeforeFlush int
+	}{
+		{name: "regular", dbBeforeFlush: 70},
+		{name: "regular batched", batch: true, dbBeforeFlush: 100},
+		{name: "native bypasses batching", native: true, batch: true, dbBeforeFlush: 70},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncateTables(t)
+			resetBatchUpdateTestState(t)
+			useUserCacheMiniRedis(t)
+			previousMode := NativePaymentWalletMode()
+			t.Cleanup(func() { SetNativePaymentWalletMode(previousMode) })
+			SetNativePaymentWalletMode(tc.native)
+			common.BatchUpdateEnabled = tc.batch
+
+			user := createReserveTestUser(t, 100)
+			require.NoError(t, populateUserCache(user))
+			require.NoError(t, DecreaseUserQuota(user.Id, 30, false))
+			assert.Equal(t, tc.dbBeforeFlush, getUserQuotaFromDB(t, user.Id))
+			balance, err := GetUserQuota(user.Id, false)
+			require.NoError(t, err)
+			assert.Equal(t, 70, balance)
+
+			batchUpdate()
+			assert.Equal(t, 70, getUserQuotaFromDB(t, user.Id))
+			cached, err := GetUserCache(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, 70, cached.Quota)
+		})
+	}
+}
+
 func TestBatchUpdateAccumulatesTwoMaximumRequestCharges(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)

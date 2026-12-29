@@ -248,7 +248,7 @@ func MarkNativePaymentPaid(e NativePaymentEvidence) error {
 }
 
 func FulfillNativePayment(tradeNo string) error {
-	var groupUserID int
+	var creditedUserID, groupUserID int
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var order NativePaymentOrder
 		if err := lockForUpdate(tx).Where("trade_no = ?", tradeNo).First(&order).Error; err != nil {
@@ -294,6 +294,7 @@ func FulfillNativePayment(tradeNo string) error {
 			if update.RowsAffected != 1 {
 				return ErrNativePaymentConflict
 			}
+			creditedUserID = order.UserID
 			return nil
 		}
 		var plan SubscriptionPlan
@@ -327,10 +328,16 @@ func FulfillNativePayment(tradeNo string) error {
 		groupUserID = order.UserID
 		return nil
 	})
-	if err == nil && groupUserID > 0 {
+	if err != nil {
+		return err
+	}
+	if creditedUserID > 0 {
+		rearmWalletQuotaReminderIfRecovered(creditedUserID)
+	}
+	if groupUserID > 0 {
 		refreshSubscriptionUserGroupCache(groupUserID, "native payment")
 	}
-	return err
+	return nil
 }
 
 func MarkNativePaymentClosed(tradeNo string) error {
