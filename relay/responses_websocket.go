@@ -552,6 +552,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					s.lastResponseID = event.Response.ID
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+				patched, patchErr := accumulator.WithTerminalUsage(c, &event.ResponsesStreamResponse, incoming.body)
+				if patchErr == nil {
+					incoming.body = patched
+				} else {
+					info.StreamStatus.MarkFailed("usage_encoding_error", "", 0)
+				}
 				state.terminal = terminalOf(incoming)
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil

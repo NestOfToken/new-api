@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/tokenkit"
 
 	"github.com/gin-gonic/gin"
 )
@@ -40,6 +41,7 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var responseTextBuilder strings.Builder
 	var toolCount int
 	var containStreamUsage bool
+	var id string
 
 	helper.SetEventStreamHeaders(c)
 
@@ -52,6 +54,9 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 
 		// 把 xAI 的usage转换为 OpenAI 的usage
+		if xAIResp.Id != "" {
+			id = xAIResp.Id
+		}
 		if xAIResp.Usage != nil {
 			containStreamUsage = true
 			usage.PromptTokens = xAIResp.Usage.PromptTokens
@@ -70,11 +75,12 @@ func xAIStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	})
 
 	if !containStreamUsage {
-		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-		usage.CompletionTokens += toolCount * 7
+		completion := tokenkit.Estimate(info.UpstreamModelName, responseTextBuilder.String()) + toolCount*7
+		usage = service.EstimatedGenerationUsage(c, info.GetEstimatePromptTokens(), completion)
+		helper.FinishChatStream(c, info, id, usage)
+	} else {
+		helper.Done(c)
 	}
-
-	helper.Done(c)
 	service.CloseResponseBodyGracefully(resp)
 	return usage, nil
 }

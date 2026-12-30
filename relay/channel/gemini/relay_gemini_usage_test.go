@@ -14,7 +14,6 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -302,7 +301,7 @@ func TestGeminiTextGenerationHandlerPromptTokensIncludeToolUsePromptTokens(t *te
 	require.Equal(t, 1120, usage.CompletionTokenDetails.ReasoningTokens)
 }
 
-func TestGeminiChatHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
+func TestGeminiChatHandlerPreservesMissingPromptWhenUsagePresent(t *testing.T) {
 	t.Parallel()
 
 	gin.SetMode(gin.TestMode)
@@ -348,12 +347,13 @@ func TestGeminiChatHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *tes
 	usage, newAPIError := GeminiChatHandler(c, info, resp)
 	require.Nil(t, newAPIError)
 	require.NotNil(t, usage)
-	require.Equal(t, 20, usage.PromptTokens)
+	require.Zero(t, usage.PromptTokens)
+	require.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 	require.Equal(t, 100, usage.CompletionTokens)
 	require.Equal(t, 110, usage.TotalTokens)
 }
 
-func TestGeminiStreamHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
+func TestGeminiStreamHandlerPreservesMissingPromptWhenUsagePresent(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -405,12 +405,13 @@ func TestGeminiStreamHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *t
 	})
 	require.Nil(t, newAPIError)
 	require.NotNil(t, usage)
-	require.Equal(t, 20, usage.PromptTokens)
+	require.Zero(t, usage.PromptTokens)
+	require.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 	require.Equal(t, 100, usage.CompletionTokens)
 	require.Equal(t, 110, usage.TotalTokens)
 }
 
-func TestGeminiTextGenerationHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
+func TestGeminiTextGenerationHandlerPreservesMissingPromptWhenUsagePresent(t *testing.T) {
 	t.Parallel()
 
 	gin.SetMode(gin.TestMode)
@@ -455,7 +456,8 @@ func TestGeminiTextGenerationHandlerUsesEstimatedPromptTokensWhenUsagePromptMiss
 	usage, newAPIError := GeminiTextGenerationHandler(c, info, resp)
 	require.Nil(t, newAPIError)
 	require.NotNil(t, usage)
-	require.Equal(t, 20, usage.PromptTokens)
+	require.Zero(t, usage.PromptTokens)
+	require.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 	require.Equal(t, 100, usage.CompletionTokens)
 	require.Equal(t, 110, usage.TotalTokens)
 }
@@ -495,7 +497,7 @@ func TestGeminiChatHandlerMissingUsageMetadataBuildsEstimatedBillingUsage(t *tes
 	require.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 }
 
-func TestGeminiStreamHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *testing.T) {
+func TestGeminiStreamHandlerPreservesPromptOnlyUsageMetadata(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	oldStreamingTimeout := constant.StreamingTimeout
@@ -505,13 +507,12 @@ func TestGeminiStreamHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *
 	})
 
 	for _, tc := range []struct {
-		name      string
-		part      dto.GeminiPart
-		usageText string
+		name string
+		part dto.GeminiPart
 	}{
-		{"text", dto.GeminiPart{Text: "partial streamed answer before disconnect"}, "partial streamed answer before disconnect"},
+		{"text", dto.GeminiPart{Text: "partial streamed answer before disconnect"}},
 		// An agent turn that only calls a tool still produced output tokens.
-		{"function call", dto.GeminiPart{FunctionCall: &dto.FunctionCall{FunctionName: "read_file", Arguments: map[string]any{"path": "main.go"}}}, `read_file{"path":"main.go"}`},
+		{"function call", dto.GeminiPart{FunctionCall: &dto.FunctionCall{FunctionName: "read_file", Arguments: map[string]any{"path": "main.go"}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -556,18 +557,18 @@ func TestGeminiStreamHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *
 			require.Nil(t, newAPIError)
 			require.NotNil(t, usage)
 			require.Equal(t, 151, usage.PromptTokens)
-			require.Equal(t, tokenkit.Estimate("gemini-3-flash-preview", tc.usageText), usage.CompletionTokens)
-			require.Greater(t, usage.CompletionTokens, 0)
+			require.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			require.Zero(t, usage.CompletionTokens)
 			require.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
 			require.NotNil(t, usage.BillingUsage)
-			require.True(t, usage.BillingUsage.Estimated)
+			require.False(t, usage.BillingUsage.Estimated)
 			require.NotNil(t, usage.BillingUsage.GeminiUsageMetadata)
 			require.Equal(t, usage.CompletionTokens, usage.BillingUsage.GeminiUsageMetadata.CandidatesTokenCount)
 		})
 	}
 }
 
-func TestGeminiChatHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *testing.T) {
+func TestGeminiChatHandlerPreservesPromptOnlyUsageMetadata(t *testing.T) {
 	t.Parallel()
 
 	gin.SetMode(gin.TestMode)
@@ -610,13 +611,13 @@ func TestGeminiChatHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *te
 	require.Nil(t, newAPIError)
 	require.NotNil(t, usage)
 	require.Equal(t, 151, usage.PromptTokens)
-	require.Greater(t, usage.CompletionTokens, 0)
+	require.Zero(t, usage.CompletionTokens)
 	require.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
 	require.NotNil(t, usage.BillingUsage)
-	require.True(t, usage.BillingUsage.Estimated)
+	require.False(t, usage.BillingUsage.Estimated)
 }
 
-func TestGeminiStreamHandlerEmptyUsageMetadataBuildsEstimatedBillingUsage(t *testing.T) {
+func TestGeminiStreamHandlerEmptyUsageObjectDoesNotTriggerEstimate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -645,14 +646,10 @@ func TestGeminiStreamHandlerEmptyUsageMetadataBuildsEstimatedBillingUsage(t *tes
 	})
 	require.Nil(t, newAPIError)
 	require.NotNil(t, usage)
-	require.Equal(t, 20, usage.PromptTokens)
-	require.NotNil(t, usage.BillingUsage)
-	require.True(t, usage.BillingUsage.Estimated)
-	require.Equal(t, dto.BillingUsageSourceGeminiChat, usage.BillingUsage.Source)
-	require.NotNil(t, usage.BillingUsage.GeminiUsageMetadata)
-	require.Equal(t, usage.PromptTokens, usage.BillingUsage.GeminiUsageMetadata.PromptTokenCount)
-	require.Equal(t, usage.CompletionTokens, usage.BillingUsage.GeminiUsageMetadata.CandidatesTokenCount)
-	require.True(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+	require.Zero(t, usage.PromptTokens)
+	require.Zero(t, usage.CompletionTokens)
+	require.Nil(t, usage.BillingUsage)
+	require.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 }
 
 // geminiInlineFrame is one stream frame carrying a single inlineData part.
@@ -764,6 +761,13 @@ func TestGeminiStreamHandlerWithoutUsageMetadataEstimatesInlineOutput(t *testing
 			require.Nil(t, newAPIError)
 			require.NotNil(t, usage)
 			assert.Equal(t, tc.wantCompletionTokens, usage.CompletionTokens)
+			if tc.wantCompletionTokens == 0 {
+				assert.Zero(t, usage.PromptTokens)
+				assert.Zero(t, usage.TotalTokens)
+				assert.Nil(t, usage.BillingUsage)
+				assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+				return
+			}
 			assert.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
 			require.NotNil(t, usage.BillingUsage)
 			require.NotNil(t, usage.BillingUsage.GeminiUsageMetadata)
@@ -776,9 +780,7 @@ func TestGeminiStreamHandlerWithoutUsageMetadataEstimatesInlineOutput(t *testing
 	}
 }
 
-// When upstream reports no completion tokens, with prompt-only usageMetadata or
-// none at all, the stream and non-stream paths apply the same inline output
-// estimate.
+// Inline estimates require an absent usage object. Preserve even partial provider counts.
 func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -801,13 +803,13 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 		{"image", []dto.GeminiPart{imagePart, imagePart}, 2 * 1400, 0},
 	} {
 		for _, metadata := range []struct {
-			name                 string
-			usageMetadata        dto.GeminiUsageMetadata
-			wantPromptTokens     int
-			overrideCompletion   int
-			hasUpstreamUsageComp bool
+			name               string
+			usageMetadata      dto.GeminiUsageMetadata
+			wantPromptTokens   int
+			overrideCompletion int
+			hasUpstreamUsage   bool
 		}{
-			{"prompt-only usage", dto.GeminiUsageMetadata{PromptTokenCount: 151, TotalTokenCount: 151}, 151, 0, false},
+			{"prompt-only usage", dto.GeminiUsageMetadata{PromptTokenCount: 151, TotalTokenCount: 151}, 151, 0, true},
 			{"no usage", dto.GeminiUsageMetadata{}, 20, 0, false},
 			{"upstream completion usage", dto.GeminiUsageMetadata{PromptTokenCount: 151, CandidatesTokenCount: 42, TotalTokenCount: 193}, 151, 42, true},
 		} {
@@ -819,6 +821,10 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 			}
 			body, err := common.Marshal(payload)
 			require.NoError(t, err)
+			if !metadata.hasUpstreamUsage {
+				body, err = common.Marshal(gin.H{"candidates": payload.Candidates})
+				require.NoError(t, err)
+			}
 
 			for _, stream := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/stream=%t", tc.name, metadata.name, stream), func(t *testing.T) {
@@ -853,7 +859,7 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 					require.NotNil(t, usage)
 					wantCompletion := tc.wantCompletionTokens
 					wantAudio := tc.wantAudioTokens
-					if metadata.hasUpstreamUsageComp {
+					if metadata.hasUpstreamUsage {
 						wantCompletion = metadata.overrideCompletion
 						wantAudio = 0
 					}
@@ -872,10 +878,8 @@ func TestGeminiHandlersWithoutCompletionUsageEstimateInlineOutput(t *testing.T) 
 	}
 }
 
-// Prompt-only usageMetadata that already lists an AUDIO candidate detail
-// without a candidate token count settles with the inline estimate once
-// (replacing it for audio, or clearing it when only images were estimated).
-func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing.T) {
+// Reported audio details are never replaced with a local estimate.
+func TestGeminiChatHandlerPromptOnlyUsageKeepsAudioCandidateDetail(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	audioPart := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "audio/l16; rate=24000; channels=1", Data: pcm100ms}}
@@ -887,8 +891,8 @@ func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing
 		wantCompletionTokens int
 		wantAudioTokens      int
 	}{
-		{"audio replaces stale detail", []dto.GeminiPart{audioPart, audioPart, audioPart}, 8, 8},
-		{"image clears stale audio detail", []dto.GeminiPart{imagePart}, 1400, 0},
+		{"audio", []dto.GeminiPart{audioPart, audioPart, audioPart}, 0, 5},
+		{"image", []dto.GeminiPart{imagePart}, 0, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -919,7 +923,7 @@ func TestGeminiChatHandlerPromptOnlyUsageReplacesAudioCandidateDetail(t *testing
 			require.Nil(t, newAPIError)
 			require.NotNil(t, usage)
 			assert.Equal(t, tc.wantCompletionTokens, usage.CompletionTokens)
-			assert.Equal(t, tc.wantAudioTokens, usage.CompletionTokenDetails.AudioTokens)
+			assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
 			require.NotNil(t, usage.BillingUsage)
 			settled, ok := usage.BillingUsage.CanonicalUsage()
 			require.True(t, ok)
@@ -1026,6 +1030,115 @@ func TestGeminiHandlersCountGroundingQueries(t *testing.T) {
 				}
 			}
 			assert.Equal(t, tt.want, counts)
+		})
+	}
+}
+
+func TestGeminiGenerationFallbackOnWire(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, text, metadata string
+			prompt, completion   int
+			estimate             bool
+		}{
+			{"empty stop", "", "", 0, 0, false},
+			{"only prompt", "answer", `,"usageMetadata":{"promptTokenCount":51,"totalTokenCount":51}`, 51, 0, false},
+			{"only output", "answer", `,"usageMetadata":{"candidatesTokenCount":7}`, 0, 7, false},
+			{"explicit zero", "answer", `,"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0}`, 0, 0, false},
+			{"missing", "answer", "", 27, 0, true},
+			{"null", "answer", `,"usageMetadata":null`, 27, 0, true},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini:generateContent", nil)
+				info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatGemini, IsStream: stream, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-argon"}}
+				info.SetEstimatePromptTokens(27)
+				wire := fmt.Sprintf(`{"custom":"preserved","candidates":[{"finishReason":"STOP","content":{"parts":[{"text":%q}]}}]%s}`, tc.text, tc.metadata)
+				handle := GeminiTextGenerationHandler
+				body := wire
+				if stream {
+					handle = GeminiTextGenerationStreamHandler
+					body = "data: " + wire + "\n\n"
+				}
+				usage, apiErr := handle(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body)), StatusCode: 200})
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, tc.estimate, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+				assert.Equal(t, tc.prompt, usage.PromptTokens)
+				downstream := strings.TrimSpace(strings.TrimPrefix(w.Body.String(), "data: "))
+				if !tc.estimate {
+					assert.Equal(t, tc.completion, usage.CompletionTokens)
+					assert.JSONEq(t, wire, downstream)
+					return
+				}
+				var result struct {
+					Custom string                   `json:"custom"`
+					Usage  *dto.GeminiUsageMetadata `json:"usageMetadata"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(downstream, &result))
+				assert.Equal(t, "preserved", result.Custom)
+				require.NotNil(t, result.Usage)
+				require.NotNil(t, usage.BillingUsage)
+				assert.True(t, usage.BillingUsage.Estimated)
+				assert.Positive(t, usage.CompletionTokens)
+				assert.Equal(t, usage.PromptTokens, result.Usage.PromptTokenCount)
+				assert.Equal(t, usage.CompletionTokens, result.Usage.CandidatesTokenCount)
+				assert.Equal(t, usage.PromptTokens+usage.CompletionTokens, result.Usage.TotalTokenCount)
+			})
+		}
+	}
+}
+
+func TestGeminiChatStreamEstimateMatchesSettlement(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+	for _, tc := range []struct {
+		name, tail string
+		estimated  bool
+	}{
+		{"missing", "", true},
+		{"late usage", `data: {"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2,"totalTokenCount":11}}` + "\n\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, ShouldIncludeUsage: true, DisablePing: true, IsStream: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-argon"}}
+			info.SetEstimatePromptTokens(73)
+			body := `data: {"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}
+
+data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":" world"}]}}]}
+
+` + tc.tail
+			usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body)), StatusCode: 200})
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			require.NotNil(t, usage.BillingUsage)
+			canonical, ok := usage.BillingUsage.CanonicalUsage()
+			require.True(t, ok)
+			assert.Equal(t, tc.estimated, usage.BillingUsage.Estimated)
+			lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n\n")
+			require.GreaterOrEqual(t, len(lines), 2)
+			assert.Equal(t, "data: [DONE]", lines[len(lines)-1])
+			var final dto.ChatCompletionsStreamResponse
+			require.NoError(t, common.UnmarshalJsonStr(strings.TrimSpace(strings.TrimPrefix(lines[len(lines)-2], "data:")), &final))
+			require.NotNil(t, final.Usage)
+			assert.Empty(t, final.Choices)
+			assert.Equal(t, canonical.PromptTokens, final.Usage.PromptTokens)
+			assert.Equal(t, canonical.CompletionTokens, final.Usage.CompletionTokens)
+			assert.Equal(t, canonical.TotalTokens, final.Usage.TotalTokens)
+			if tc.estimated {
+				assert.Equal(t, 73, final.Usage.PromptTokens)
+				assert.Positive(t, final.Usage.CompletionTokens)
+			} else {
+				assert.Equal(t, 9, final.Usage.PromptTokens)
+				assert.Equal(t, 2, final.Usage.CompletionTokens)
+			}
 		})
 	}
 }

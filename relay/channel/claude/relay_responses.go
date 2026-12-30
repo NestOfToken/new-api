@@ -56,6 +56,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			info.ObserveResponseModel(claudeResponse.Message.Model)
 			info.UpstreamModelName = claudeResponse.Message.Model
 		}
+		stream.observeUsage(&claudeResponse)
 		FormatClaudeResponseInfo(&claudeResponse, nil, stream.ClaudeResponseInfo)
 		countClaudeStreamBillableTools(info, &claudeResponse)
 		hostedEvents, consumed, err := hostedBridge.Convert(&claudeResponse, state)
@@ -86,7 +87,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	})
 	info.StreamStatus.RequireTerminal()
 	if stream.hasOutput || upstreamErr == nil && writeErr == nil {
-		completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
+		stream.completeUsage(c, info)
 	}
 	if upstreamErr == nil && writeErr == nil {
 		usage := buildOpenAIStyleUsageFromClaudeUsage(stream.Usage)

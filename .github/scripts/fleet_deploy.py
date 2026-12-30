@@ -87,10 +87,17 @@ def drain_target(client, settings, target):
     change_weight(client, settings, target, 0)
     release_event("CLB confirmed weight zero", target["name"])
     os.environ["TENCENTCLOUD_INSTANCE_ID"] = target["id"]
-    result = remote_deploy(drain_only=True)
-    if not isinstance(result, dict) or type(result.get("drained")) is not bool:
-        raise RuntimeError("Unconfirmed drain operation on " + target["name"])
-    release_event("Drain completed" if result["drained"] else "Drain deadline reached", target["name"])
+    # The remote drain deadline bounds one observation, not a user stream.
+    # Remain at weight zero until idle is confirmed. The job timeout still
+    # bounds the rollout, and an interrupted run can resume this target.
+    while True:
+        result = remote_deploy(drain_only=True)
+        if not isinstance(result, dict) or type(result.get("drained")) is not bool:
+            raise RuntimeError("Unconfirmed drain operation on " + target["name"])
+        if result["drained"]:
+            release_event("Drain completed", target["name"])
+            return
+        release_event("Requests still active; continuing to drain", target["name"])
 
 
 def rollout(client, settings, targets, surge):

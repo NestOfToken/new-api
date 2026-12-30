@@ -148,14 +148,28 @@ class FleetDeploymentTests(unittest.TestCase):
         self.assertNotIn(("weight", "slave", 0), self.events)
         self.assertFalse(any(e["action"] == "finish_surge" for e in self.calls))
 
-    def test_known_drain_deadline_can_proceed_but_unconfirmed_result_cannot(self):
+    def test_drain_requires_confirmation_even_after_deadline(self):
         self.drain_result = {}
         with self.assertRaisesRegex(RuntimeError, "Unconfirmed drain"):
             self.release()
         self.assertEqual(self.images["ins-master"], "current")
+        self.events.clear()
         self.drain_result = {"drained": False}
-        self.release()
+        remote = self.remote
+
+        def wait_for_idle(**options):
+            result = remote(**options)
+            if result == {"drained": False}:
+                self.assertEqual(self.images["ins-master"], "current")
+                self.assertEqual(self.weights["ins-master"], 0)
+                self.drain_result = {"drained": True}
+            return result
+
+        with patch.object(fleet_deploy, "remote_deploy", side_effect=wait_for_idle):
+            self.release()
         self.assertEqual(self.phase, "done")
+        index = self.events.index(("prepared", "master"))
+        self.assertEqual(self.events[:index].count(("drain_only", "master")), 2)
 
     def test_partial_surge_drain_requires_all_originals_on_new_image(self):
         self.phase = "rolling"

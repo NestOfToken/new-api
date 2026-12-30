@@ -89,24 +89,26 @@ func TestResponsesUsageAccumulatorInterruptedTextFallback(t *testing.T) {
 				accumulator.Observe(&dto.ResponsesStreamResponse{Type: "response.failed", Response: &dto.OpenAIResponsesResponse{Usage: upstream}}, nil)
 			}
 			usage := accumulator.Finish()
-			assert.Equal(t, 1, usage.CompletionTokens)
+
 			if withUsage {
 				assert.Equal(t, 20, usage.PromptTokens)
-				assert.Equal(t, 21, usage.TotalTokens)
+				assert.Zero(t, usage.CompletionTokens)
+				assert.Equal(t, 20, usage.TotalTokens)
 				require.NotNil(t, usage.BillingUsage)
 				assert.Equal(t, dto.BillingUsageSourceOAIResponses, usage.BillingUsage.Source)
-				assert.True(t, usage.BillingUsage.Estimated)
+				assert.False(t, usage.BillingUsage.Estimated)
 				canonical, ok := usage.BillingUsage.CanonicalUsage()
 				require.True(t, ok)
 				assert.Equal(t, 4, canonical.PromptTokensDetails.CachedTokens)
-				assert.Equal(t, 1, canonical.CompletionTokens)
+				assert.Zero(t, canonical.CompletionTokens)
 			} else {
 				assert.Equal(t, 100, usage.PromptTokens)
 				assert.Equal(t, 101, usage.TotalTokens)
+				assert.Equal(t, 1, usage.CompletionTokens)
 			}
 			accumulator.Observe(&dto.ResponsesStreamResponse{Type: "response.output_text.delta", Delta: " late output"}, nil)
 			assert.Equal(t, usage, accumulator.Finish())
-			assert.Equal(t, 1, usage.CompletionTokens)
+
 		})
 	}
 }
@@ -276,19 +278,19 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 			wantCompletion: tokenkit.Count(model, summary+arguments),
 		},
 		{
-			name: "created only then disconnect bills the prompt",
+			name: "created only then disconnect has no billable output",
 			events: []dto.ResponsesStreamResponse{
 				{Type: "response.created", Response: inProgress},
 			},
-			wantPrompt: 100,
+			wantPrompt: 0,
 		},
 		{
-			name: "incomplete without usage bills the prompt",
+			name: "incomplete without usage has no billable output",
 			events: []dto.ResponsesStreamResponse{
 				{Type: "response.created", Response: inProgress},
 				{Type: "response.incomplete", Response: &dto.OpenAIResponsesResponse{Status: []byte(`"incomplete"`)}},
 			},
-			wantPrompt: 100,
+			wantPrompt: 0,
 		},
 		{
 			name: "completed without usage estimates from terminal output",

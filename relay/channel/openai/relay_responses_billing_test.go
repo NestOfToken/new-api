@@ -706,3 +706,102 @@ func TestAzureHostedWebSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerationUsageFallbackOnWire(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+	for _, tc := range []struct {
+		name, body                   string
+		stream, responses, estimated bool
+		prompt, output               int
+	}{
+		{"chat text", `{"choices":[{"message":{"content":"answer"}}]}`, false, false, true, 57, 0},
+		{"chat role only", `{"choices":[{"message":{"role":"assistant"}}]}`, false, false, false, 0, 0},
+		{"chat explicit zero", `{"usage":{"prompt_tokens":0,"completion_tokens":0},"choices":[{"message":{"content":"answer"}}]}`, false, false, false, 0, 0},
+		{"chat output only", `{"usage":{"completion_tokens":15},"choices":[{"message":{"content":"answer"}}]}`, false, false, false, 0, 15},
+		{"chat stream reasoning", `data: {"choices":[{"delta":{"reasoning_content":"reasoning"}}],"usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`, true, false, true, 57, 0},
+		{"chat stream early usage", `data: {"choices":[],"usage":{"prompt_tokens":8}}
+
+data: {"choices":[{"delta":{"content":"answer"}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`, true, false, false, 8, 0},
+		{"chat stream only stop", `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`, true, false, false, 0, 0},
+		{"responses text", `{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}`, false, true, true, 57, 0},
+		{"responses stream", `data: {"type":"response.output_text.delta","delta":"hello"}
+
+data: {"type":"response.completed","response":{"status":"completed","extra":true}}
+
+`, true, true, true, 57, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, resp, info := newResponsesChatTestContext(t, tc.body, tc.stream)
+			info.RelayMode = relayconstant.RelayModeChatCompletions
+			info.SetEstimatePromptTokens(57)
+			handle := OpenaiHandler
+			switch {
+			case tc.responses && tc.stream:
+				handle = OaiResponsesStreamHandler
+			case tc.responses:
+				handle = OaiResponsesHandler
+			case tc.stream:
+				handle = OaiStreamHandler
+			}
+			usage, apiErr := handle(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, tc.estimated, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			assert.Equal(t, tc.prompt, usage.PromptTokens)
+			if !tc.estimated {
+				assert.Equal(t, tc.output, usage.CompletionTokens)
+				assert.NotContains(t, w.Body.String(), `"prompt_tokens":57`)
+				return
+			}
+			require.Positive(t, usage.CompletionTokens)
+			assert.Equal(t, usage.PromptTokens+usage.CompletionTokens, usage.TotalTokens)
+			body := strings.TrimSpace(w.Body.String())
+			if tc.stream {
+				if !tc.responses {
+					assert.True(t, strings.HasSuffix(body, "data: [DONE]"))
+					body = strings.TrimSpace(strings.TrimSuffix(body, "data: [DONE]"))
+				}
+				pos := strings.LastIndex(body, "data: ")
+				require.NotEqual(t, -1, pos)
+				body = body[pos+len("data: "):]
+			}
+			var decoded struct {
+				Usage    *dto.Usage                   `json:"usage"`
+				Response *dto.OpenAIResponsesResponse `json:"response"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(body, &decoded))
+			if tc.responses && tc.stream {
+				require.NotNil(t, decoded.Response)
+				decoded.Usage = decoded.Response.Usage
+				assert.Contains(t, body, `"extra":true`)
+			}
+			require.NotNil(t, decoded.Usage)
+			if tc.responses {
+				assert.Equal(t, usage.PromptTokens, decoded.Usage.InputTokens)
+				assert.Equal(t, usage.CompletionTokens, decoded.Usage.OutputTokens)
+			} else {
+				assert.Equal(t, usage.PromptTokens, decoded.Usage.PromptTokens)
+				assert.Equal(t, usage.CompletionTokens, decoded.Usage.CompletionTokens)
+			}
+			assert.Equal(t, usage.TotalTokens, decoded.Usage.TotalTokens)
+		})
+	}
+}

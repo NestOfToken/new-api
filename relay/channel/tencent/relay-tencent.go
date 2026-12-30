@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -92,6 +93,8 @@ func streamResponseTencent2OpenAI(TencentResponse *TencentChatResponse) *dto.Cha
 
 func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	var responseText strings.Builder
+	var usage *dto.Usage
+	var responseID string
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(bufio.ScanLines)
 
@@ -111,6 +114,13 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 			continue
 		}
 
+		if tencentResponse.Id != "" {
+			responseID = tencentResponse.Id
+		}
+		if ojson.Get(data, "Usage").IsObject() {
+			snapshot := tencentResponse.Usage
+			usage = dto.MergeUsageNonZero(usage, &dto.Usage{PromptTokens: snapshot.PromptTokens, CompletionTokens: snapshot.CompletionTokens, TotalTokens: snapshot.TotalTokens})
+		}
 		response := streamResponseTencent2OpenAI(&tencentResponse)
 		if len(response.Choices) != 0 {
 			responseText.WriteString(response.Choices[0].Delta.GetContentString())
@@ -126,11 +136,12 @@ func tencentStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *htt
 		common.SysLog(common.LogText("error reading stream: %s", err.Error()))
 	}
 
-	helper.Done(c)
-
+	if usage == nil {
+		usage = service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+	}
+	helper.FinishChatStream(c, info, responseID, usage)
 	service.CloseResponseBodyGracefully(resp)
-
-	return service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens()), nil
+	return usage, nil
 }
 
 func tencentHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -83,7 +84,7 @@ func stopReasonCohere2OpenAI(reason string) string {
 func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	responseId := helper.GetResponseID(c)
 	createdTime := common.GetTimestamp()
-	usage := &dto.Usage{}
+	var usage *dto.Usage
 	responseText := ""
 	scanner := helper.NewStreamScanner(resp.Body)
 	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
@@ -140,9 +141,11 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 						FinishReason: &finishReason,
 					},
 				}
-				if cohereResp.Response != nil {
+				if cohereResp.Response != nil && ojson.Get(data, "response.meta.billed_units").IsObject() {
+					usage = &dto.Usage{}
 					usage.PromptTokens = cohereResp.Response.Meta.BilledUnits.InputTokens
 					usage.CompletionTokens = cohereResp.Response.Meta.BilledUnits.OutputTokens
+					usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 				}
 			} else {
 				openaiResp.Choices = []dto.ChatCompletionsStreamResponseChoice{
@@ -164,13 +167,13 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonStr)})
 			return true
 		case <-stopChan:
-			c.Render(-1, common.CustomEvent{Data: "data: [DONE]"})
 			return false
 		}
 	})
-	if usage.PromptTokens == 0 {
+	if usage == nil {
 		usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
 	}
+	helper.FinishChatStream(c, info, responseId, usage)
 	return usage, nil
 }
 

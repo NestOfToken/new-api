@@ -18,6 +18,8 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 
+	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
 )
 
@@ -90,8 +92,10 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 // estimate. A converter can buffer or drop a whole Claude content block.
 type Stream struct {
 	*ClaudeResponseInfo
-	started   bool
-	hasOutput bool
+	started       bool
+	hasOutput     bool
+	reportedUsage bool
+	sentEstimate  bool
 }
 
 func NewStream(c *gin.Context, info *relaycommon.RelayInfo) *Stream {
@@ -113,6 +117,7 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	s.observeUsage(&claudeResponse)
 	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 		info.ObserveResponseModel(claudeResponse.Message.Model)
 	}
@@ -138,6 +143,22 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 			// 解决 AWS Bedrock 等上游返回的 message_delta 缺少这些字段的问题
 			if !shouldSkipClaudeMessageDeltaUsagePatch(info) {
 				data = patchClaudeMessageDeltaUsageData(data, buildMessageDeltaPatchUsage(&claudeResponse, s.ClaudeResponseInfo))
+			}
+		}
+		if !s.reportedUsage && !s.sentEstimate && (claudeResponse.Type == "message_delta" || claudeResponse.Type == "message_stop") {
+			s.completeUsage(c, info)
+			if s.Usage.CompletionTokens > 0 {
+				estimated := &dto.ClaudeUsage{InputTokens: s.Usage.PromptTokens, OutputTokens: s.Usage.CompletionTokens}
+				if claudeResponse.Type == "message_delta" {
+					patched, err := withClaudeUsage([]byte(data), estimated)
+					if err != nil {
+						return types.NewError(err, types.ErrorCodeBadResponseBody)
+					}
+					data = string(patched)
+				} else if err := helper.ClaudeData(c, dto.ClaudeResponse{Type: "message_delta", Delta: &dto.ClaudeMediaMessage{}, Usage: estimated}); err != nil {
+					return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+				}
+				s.sentEstimate = true
 			}
 		}
 		countClaudeStreamBillableTools(info, &claudeResponse)
@@ -327,10 +348,10 @@ func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *
 		}
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		helper.StreamErrorData(c, info.RelayFormat, streamErr)
-		completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
+		s.completeUsage(c, info)
 		return s.Usage, nil
 	}
-	completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
+	s.completeUsage(c, info)
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
@@ -361,37 +382,31 @@ func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *
 	return s.Usage, nil
 }
 
-// completeClaudeStreamUsage fills the usage a stream left unreported from the
-// streamed content and finalizes its billing usage.
-func completeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
-	// Claude input_tokens excludes cache reads and writes, so a fully cached
-	// prompt reports zero input; the prompt is uncounted only when the total
-	// with cache is zero as well. Zero output is uncounted only when content
-	// was streamed, so a refusal before any output keeps its zeros.
-	missingInputUsage := buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage).PromptTokens == 0
-	missingOutputUsage := claudeInfo.Usage.CompletionTokens == 0 && claudeInfo.ResponseText.Len() > 0
-	if missingInputUsage || missingOutputUsage || !claudeInfo.Done {
-		if common.DebugEnabled {
-			common.SysLog(common.LogText("claude response usage is not complete, maybe upstream error"))
-		}
-		// 只补缺失字段，不整份覆盖——保留 message_start 已拿到的 cache 字段
-		fallback := service.ResponseText2Usage(c, claudeInfo.ResponseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
-		// Each tool_use block costs about 40 output tokens beyond its name and JSON
-		// input (measured on Claude Haiku 4.5 and Sonnet 5 agent turns).
-		fallback.CompletionTokens += claudeInfo.ToolUseCount * 40
-		if missingOutputUsage ||
-			(!claudeInfo.Done && fallback.CompletionTokens > claudeInfo.Usage.CompletionTokens) {
-			claudeInfo.Usage.CompletionTokens = fallback.CompletionTokens
-		}
-		if missingInputUsage {
-			claudeInfo.Usage.PromptTokens = fallback.PromptTokens
-		}
-		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
+func (s *Stream) observeUsage(frame *dto.ClaudeResponse) {
+	if frame.Usage != nil || (frame.Message != nil && frame.Message.Usage != nil) {
+		s.reportedUsage = true
 	}
-	if claudeInfo.Usage != nil {
-		claudeInfo.Usage.UsageSemantic = "anthropic"
+}
+
+func (s *Stream) completeUsage(c *gin.Context, info *relaycommon.RelayInfo) {
+	if !s.reportedUsage && !s.sentEstimate {
+		completion := tokenkit.Estimate(info.UpstreamModelName, s.ResponseText.String()) + s.ToolUseCount*40
+		s.Usage = service.EstimatedGenerationUsage(c, info.GetEstimatePromptTokens(), completion)
 	}
-	relayconvert.FinalizeClaudeStreamBillingUsage(claudeInfo)
+	s.Usage.UsageSemantic = "anthropic"
+	s.Usage.TotalTokens = s.Usage.PromptTokens + s.Usage.CompletionTokens
+	relayconvert.FinalizeClaudeStreamBillingUsage(s.ClaudeResponseInfo)
+	if s.Usage.BillingUsage != nil {
+		s.Usage.BillingUsage.Estimated = !s.reportedUsage
+	}
+}
+
+func withClaudeUsage(data []byte, usage *dto.ClaudeUsage) ([]byte, error) {
+	raw, err := common.Marshal(usage)
+	if err != nil {
+		return nil, err
+	}
+	return ojson.SetRawBytes(data, "usage", raw)
 }
 
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
@@ -421,6 +436,32 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
 	}
+	estimated := claudeResponse.Usage == nil
+	if estimated {
+		var text strings.Builder
+		tools := 0
+		for _, block := range claudeResponse.Content {
+			text.WriteString(block.GetText())
+			if block.Thinking != nil {
+				text.WriteString(*block.Thinking)
+			}
+			if block.Type == "tool_use" && block.Name != "" {
+				tools++
+				text.WriteString(block.Name)
+				args, _ := common.Marshal(block.Input)
+				text.Write(args)
+			}
+		}
+		completion := tokenkit.Estimate(info.UpstreamModelName, text.String()) + tools*40
+		if completion > 0 {
+			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+			claudeResponse.Usage = &dto.ClaudeUsage{InputTokens: info.GetEstimatePromptTokens(), OutputTokens: completion}
+			data, err = withClaudeUsage(data, claudeResponse.Usage)
+			if err != nil {
+				return types.NewError(err, types.ErrorCodeBadResponseBody)
+			}
+		}
+	}
 	if claudeResponse.Usage != nil {
 		claudeInfo.Usage.PromptTokens = claudeResponse.Usage.InputTokens
 		claudeInfo.Usage.CompletionTokens = claudeResponse.Usage.OutputTokens
@@ -429,6 +470,9 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		claudeInfo.Usage.BillingUsage = dto.CloneBillingUsage(claudeResponse.Usage.BillingUsage)
 		if claudeInfo.Usage.BillingUsage == nil {
 			claudeInfo.Usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(claudeResponse.Usage)
+		}
+		if estimated && claudeInfo.Usage.BillingUsage != nil {
+			claudeInfo.Usage.BillingUsage.Estimated = true
 		}
 		claudeInfo.Usage.PromptTokensDetails.CachedTokens = claudeResponse.Usage.CacheReadInputTokens
 		claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens = claudeResponse.Usage.CacheCreationInputTokens

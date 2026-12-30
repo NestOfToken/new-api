@@ -292,6 +292,21 @@ func ObjectData(c *gin.Context, object any) error {
 	return StringData(c, string(jsonData))
 }
 
+// FinishChatStream writes the same snapshot the adapter returns for settlement.
+// Callers that forwarded a provider usage chunk must not emit it a second time.
+func FinishChatStream(c *gin.Context, info *relaycommon.RelayInfo, id string, usage *dto.Usage) {
+	if info.ShouldIncludeUsage && usage != nil {
+		if id == "" {
+			id = GetResponseID(c)
+		}
+		if err := ObjectData(c, GenerateFinalUsageResponse(id, common.GetTimestamp(), info.UpstreamModelName, *usage)); err != nil {
+			logger.LogError(c, common.LogText("send final response failed: %s", err.Error()))
+			return
+		}
+	}
+	Done(c)
+}
+
 func Done(c *gin.Context) {
 	_ = StringData(c, "[DONE]")
 }

@@ -38,12 +38,21 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	info.ObserveResponseModel(responsesResponse.Model)
 	responseBody = rewriteSGLangResponsesCreatedAt(info, responseBody, "created_at", responsesResponse.CreatedAt)
 
-	// 写入新的 response body
+	usage := &dto.Usage{}
+	if responsesResponse.Usage != nil {
+		service.ApplyResponsesUsage(usage, responsesResponse.Usage)
+	} else {
+		text := service.ExtractOutputTextFromResponses(&responsesResponse)
+		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
+		if usage.CompletionTokens > 0 {
+			responseBody, err = service.WithResponsesUsage(responseBody, "usage", usage)
+			if err != nil {
+				return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			}
+		}
+	}
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	// compute usage
-	usage := &dto.Usage{}
-	service.ApplyResponsesUsage(usage, responsesResponse.Usage)
 	// Count actual tool invocations from Output (not tool declarations).
 	for _, output := range responsesResponse.Output {
 		switch output.Type {
@@ -89,7 +98,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
-		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+		patched, err := accumulator.WithTerminalUsage(c, &streamResponse, common.StringToByteSlice(data))
+		if err != nil {
+			sr.Stop(err)
+			return
+		}
+		if err := helper.ResponseChunkData(c, streamResponse, string(patched)); err != nil {
 			sr.Stop(err)
 			return
 		}

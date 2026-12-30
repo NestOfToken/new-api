@@ -21,12 +21,22 @@ import (
 //}
 
 func ResponseText2Usage(c *gin.Context, responseText string, modeName string, promptTokens int) *dto.Usage {
-	common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
-	usage := &dto.Usage{}
-	usage.PromptTokens = promptTokens
-	usage.CompletionTokens = tokenkit.Estimate(modeName, responseText)
-	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-	return usage
+	return EstimatedGenerationUsage(c, promptTokens, tokenkit.Estimate(modeName, responseText))
+}
+
+// EstimatedGenerationUsage is only for generation without provider usage.
+// A reservation or a stream control frame alone is not billable output.
+func EstimatedGenerationUsage(c *gin.Context, promptTokens, completionTokens int) *dto.Usage {
+	if completionTokens <= 0 {
+		return &dto.Usage{}
+	}
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+	}
+	return &dto.Usage{
+		PromptTokens: promptTokens, CompletionTokens: completionTokens,
+		TotalTokens: promptTokens + completionTokens,
+	}
 }
 
 func ValidUsage(usage *dto.Usage) bool {

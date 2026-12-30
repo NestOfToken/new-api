@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/tokenkit"
+	"github.com/gin-gonic/gin"
 )
 
 // ResponsesUsageAccumulator owns the accounting facts for one Responses stream.
@@ -21,7 +24,7 @@ type ResponsesUsageAccumulator struct {
 	outputText     strings.Builder
 	imageCounter   relaycommon.ImageGenerationCallCounter
 	imageCommitted bool
-	started        bool
+	reported       bool
 	finished       bool
 }
 
@@ -38,12 +41,14 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 	if event.Response != nil {
 		a.info.ObserveResponseModel(event.Response.Model)
 	}
-	a.started = true
+	if event.Response != nil && event.Response.Usage != nil {
+		a.reported = true
+		ApplyResponsesUsage(a.usage, event.Response.Usage)
+	}
 	ObserveResponsesOutcome(a.info, event)
 	switch event.Type {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 		if event.Response != nil {
-			ApplyResponsesUsage(a.usage, event.Response.Usage)
 			if a.outputText.Len() == 0 {
 				// Some upstreams carry the output only on the terminal event.
 				a.outputText.WriteString(relayconvert.ExtractOutputTextFromResponses(event.Response))
@@ -96,23 +101,35 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 		a.imageCounter.Commit(a.info)
 		a.imageCommitted = true
 	}
-	if a.usage.CompletionTokens == 0 {
-		if output := a.outputText.String(); output != "" {
-			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
-		}
-	}
-	// Upstream bills the prompt as soon as it starts generating, so a stream
-	// that produced any event but no usage still owes its input tokens unless
-	// upstream reported an explicit failure.
-	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
-	if a.usage.PromptTokens == 0 && billsPrompt {
-		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
-	}
-	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
-	if a.usage.BillingUsage != nil {
-		a.usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(a.usage.BillingUsage, a.usage.CompletionTokens)
+	if !a.reported && a.outputText.Len() > 0 {
+		a.usage = EstimatedGenerationUsage(nil, a.info.GetEstimatePromptTokens(), tokenkit.Count(a.info.GetUpstreamModelName(), a.outputText.String()))
 	}
 	return a.usage
+}
+
+// WithTerminalUsage adds only a missing Responses usage object. Both transports
+// settle the same immutable snapshot returned by Finish.
+func (a *ResponsesUsageAccumulator) WithTerminalUsage(c *gin.Context, event *dto.ResponsesStreamResponse, raw []byte) ([]byte, error) {
+	if a.reported || event.Response == nil {
+		return raw, nil
+	}
+	switch event.Type {
+	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		usage := a.Finish()
+		if usage.CompletionTokens > 0 {
+			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+			return WithResponsesUsage(raw, "response.usage", usage)
+		}
+	}
+	return raw, nil
+}
+
+func WithResponsesUsage(raw []byte, path string, usage *dto.Usage) ([]byte, error) {
+	wire, err := common.Marshal(gin.H{"input_tokens": usage.PromptTokens, "output_tokens": usage.CompletionTokens, "total_tokens": usage.TotalTokens})
+	if err != nil {
+		return nil, err
+	}
+	return ojson.SetRawBytes(raw, path, wire)
 }
 
 // ObserveResponsesOutcome records the protocol outcome of one Responses event
