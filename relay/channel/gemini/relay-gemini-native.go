@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,7 +32,7 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 
 	// 解析为 Gemini 原生响应格式
 	var geminiResponse dto.GeminiChatResponse
-	err = common.Unmarshal(responseBody, &geminiResponse)
+	err = decodeGeminiGeneration(responseBody, &geminiResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -113,6 +114,21 @@ func withGeminiUsage(data []byte, metadata *dto.GeminiUsageMetadata) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
+	// A placeholder can still carry provider extensions such as trafficType.
+	if prior := ojson.GetBytes(data, "usageMetadata"); prior.IsObject() && prior.Raw != "{}" {
+		var fields map[string]json.RawMessage
+		if err := common.UnmarshalJsonStr(prior.Raw, &fields); err != nil {
+			return nil, err
+		}
+		delete(fields, "billing_usage")
+		if err := common.Unmarshal(raw, &fields); err != nil {
+			return nil, err
+		}
+		raw, err = common.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return ojson.SetRawBytes(data, "usageMetadata", raw)
 }
 
@@ -122,6 +138,7 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 	// Hold only a terminal frame without usage. A later provider snapshot takes
 	// precedence. Otherwise clients stopping at finishReason see the estimate.
 	var terminal string
+	var receivedUsage bool
 	write := func(data string) bool {
 		if err := helper.StringData(c, data); err != nil {
 			logger.LogError(c, common.LogText("failed to write stream data: %s", err.Error()))
@@ -131,7 +148,17 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		return true
 	}
 	usage, apiErr := geminiStreamHandler(c, info, resp, func(data string, frame *dto.GeminiChatResponse) bool {
+		receivedUsage = receivedUsage || frame.HasUsageMetadata
 		if terminal != "" {
+			// A usage-only placeholder following STOP must not flush the
+			// terminal frame before the estimate can be attached.
+			if !frame.HasUsageMetadata && len(frame.Candidates) == 0 {
+				fields := ojson.Parse(data).Map()
+				if value, ok := fields["usageMetadata"]; ok && len(fields) == 1 &&
+					(value.Type == ojson.Null || (value.IsObject() && len(value.Map()) == 0)) {
+					return true
+				}
+			}
 			pending := terminal
 			terminal = ""
 			if !write(pending) {
@@ -151,7 +178,7 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 	if isGeminiDownstreamStop(c, info) {
 		return usage, apiErr
 	}
-	if apiErr == nil && usage != nil && usage.BillingUsage != nil && usage.BillingUsage.Estimated {
+	if apiErr == nil && !receivedUsage && usage != nil && usage.BillingUsage != nil && usage.BillingUsage.Estimated {
 		if terminal == "" {
 			// No finishReason was received. Do not invent a successful finish.
 			terminal = "{}"

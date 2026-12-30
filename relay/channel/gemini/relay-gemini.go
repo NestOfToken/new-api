@@ -36,7 +36,70 @@ func buildUsageFromGeminiMetadata(metadata *dto.GeminiUsageMetadata, fallbackPro
 	return *usage
 }
 
-// A provider snapshot, including prompt-only or zero usage, is authoritative.
+// Decode all Gemini generation paths the same way. The wire DTO tracks object
+// presence, but an empty placeholder is not a provider token report.
+func decodeGeminiGeneration(data []byte, response *dto.GeminiChatResponse) error {
+	if err := common.Unmarshal(data, response); err != nil {
+		return err
+	}
+	if !response.HasUsageMetadata || dto.HasGeminiUsageMetadataTokens(&response.UsageMetadata) {
+		return nil
+	}
+	if _, ok := response.UsageMetadata.BillingUsage.CanonicalUsage(); ok {
+		return nil
+	}
+
+	// Only ambiguous zero-valued objects need a second look. A numeric zero
+	// is authoritative, whereas omitted or null counters carry no measurement.
+	metadata := ojson.GetBytes(data, "usageMetadata")
+	if hasGeminiTokenCounters(metadata) {
+		return nil
+	}
+	if billing := metadata.Get("billing_usage"); billing.IsObject() {
+		// CanonicalUsage deliberately excludes all-zero snapshots. Respect an
+		// explicit zero from a previous relay even when no outer counter exists.
+		if hasGeminiTokenCounters(billing.Get("gemini_usage_metadata")) {
+			return nil
+		}
+		for _, field := range []string{
+			"openai_usage.prompt_tokens", "openai_usage.completion_tokens", "openai_usage.total_tokens",
+			"openai_usage.input_tokens", "openai_usage.output_tokens",
+			"claude_usage.input_tokens", "claude_usage.output_tokens",
+			"claude_usage.cache_creation_input_tokens", "claude_usage.cache_read_input_tokens",
+		} {
+			if billing.Get(field).Type == ojson.Number {
+				return nil
+			}
+		}
+	}
+	response.HasUsageMetadata = false
+	response.UsageMetadata = dto.GeminiUsageMetadata{}
+	return nil
+}
+
+func hasGeminiTokenCounters(metadata ojson.Result) bool {
+	if !metadata.IsObject() || metadata.Raw == "{}" {
+		return false
+	}
+	for _, field := range []string{
+		"promptTokenCount", "toolUsePromptTokenCount", "candidatesTokenCount",
+		"thoughtsTokenCount", "totalTokenCount", "cachedContentTokenCount",
+	} {
+		if metadata.Get(field).Type == ojson.Number {
+			return true
+		}
+	}
+	for _, field := range []string{"promptTokensDetails", "toolUsePromptTokensDetails", "candidatesTokensDetails"} {
+		for _, detail := range metadata.Get(field).Array() {
+			if detail.Get("tokenCount").Type == ojson.Number {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A provider snapshot, including prompt-only or explicit zero usage, is authoritative.
 func estimateGeminiGeneration(c *gin.Context, info *relaycommon.RelayInfo, text string, inline geminiInlineOutput) *dto.Usage {
 	completion := tokenkit.Estimate(info.UpstreamModelName, text)
 	var audio int
@@ -60,9 +123,17 @@ func geminiResponseUsageText(response *dto.GeminiChatResponse) string {
 				text.WriteString(part.Text)
 			}
 			// Function calls are most of an agent turn's output.
-			if part.FunctionCall != nil {
-				text.WriteString(part.FunctionCall.FunctionName)
-				args, _ := common.Marshal(part.FunctionCall.Arguments)
+			call := part.FunctionCall
+			if call == nil {
+				continue
+			}
+			text.WriteString(call.FunctionName)
+			// A placeholder functionCall must not contribute synthetic "null".
+			if call.Arguments == nil {
+				continue
+			}
+			args, _ := common.Marshal(call.Arguments)
+			if call.FunctionName != "" || string(args) != "{}" {
 				text.Write(args)
 			}
 		}
@@ -268,7 +339,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var geminiResponse dto.GeminiChatResponse
-		if err := common.UnmarshalJsonStr(data, &geminiResponse); err != nil {
+		if err := decodeGeminiGeneration(common.StringToByteSlice(data), &geminiResponse); err != nil {
 			streamErr = fmt.Errorf("unmarshal Gemini stream response: %w", err)
 			sr.Stop(streamErr)
 			return
@@ -477,7 +548,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	service.CloseResponseBodyGracefully(resp)
 	logger.LogDebug(c, "Gemini response body: %s", responseBody)
 	var geminiResponse dto.GeminiChatResponse
-	err = common.Unmarshal(responseBody, &geminiResponse)
+	err = decodeGeminiGeneration(responseBody, &geminiResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
