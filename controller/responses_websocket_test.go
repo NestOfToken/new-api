@@ -934,6 +934,7 @@ func TestClaudeResponsesFailureFixedPrice(t *testing.T) {
 // TEST_RESPONSES_SQL_DSN / TEST_RESPONSES_LOG_SQL_DSN optionally run these
 // entry-point regressions against isolated real MySQL/PostgreSQL databases.
 func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	for _, transport := range []string{"websocket", "http-sse"} {
 		for _, tc := range []struct {
 			name, expression, terminal string
@@ -990,6 +991,12 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 				setting.ModelRequestRateLimitDurationMinutes = 1
 				setting.ModelRequestRateLimitSuccessCount = 1
 				setting.ModelRequestRateLimitCount = 0
+				wantTerminal := terminal
+				if tc.delta {
+					// This fixture turns off prompt counting. The one output token is
+					// still settled and reported, without hiding the failed outcome.
+					wantTerminal = `{"type":"response.failed","response":{"id":"first","status":"failed","usage":{"input_tokens":0,"output_tokens":1,"total_tokens":1}}}`
+				}
 				if transport == "http-sse" {
 					request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hi","stream":true,"max_output_tokens":1}`))
 					require.NoError(t, err)
@@ -1001,13 +1008,19 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, response.Body.Close())
 					assert.Equal(t, http.StatusOK, response.StatusCode)
-					assert.Contains(t, string(body), terminal)
+					data := string(body)
+					pos := strings.LastIndex(data, "data: ")
+					require.NotEqual(t, -1, pos)
+					assert.JSONEq(t, wantTerminal, strings.TrimSpace(data[pos+len("data: "):]))
 				} else {
 					require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","stream_id":"planner","model":"ws-billing","input":"hi","max_output_tokens":1}`)))
-					for _, expected := range events {
+					for i, expected := range events {
+						if i == len(events)-1 {
+							expected = wantTerminal
+						}
 						actual, err := common.Marshal(readResponsesWSTestEvent(t, fixture.client))
 						require.NoError(t, err)
-						assert.JSONEq(t, expected, string(actual), "upstream frames must be delivered once and unchanged")
+						assert.JSONEq(t, expected, string(actual), "only absent usage on a terminal after output can be filled")
 					}
 				}
 				quotas := []int{1000}
