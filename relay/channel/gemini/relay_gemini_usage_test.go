@@ -1196,6 +1196,78 @@ func TestGeminiChatPlaceholderUsageOnWire(t *testing.T) {
 	}
 }
 
+func TestGeminiChatFinishReasonOnWire(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+
+	for _, tc := range []struct {
+		reason, want string
+	}{
+		{"SAFETY", "SAFETY"},
+		{"PROHIBITED_CONTENT", "PROHIBITED_CONTENT"},
+		{"RECITATION", "content_filter"},
+		{"STOP", "stop"},
+		{"MAX_TOKENS", "length"},
+		{"", "stop"},
+	} {
+		name := tc.reason
+		if name == "" {
+			name = "missing finish"
+		}
+		t.Run(name, func(t *testing.T) {
+			candidate := fmt.Sprintf(`{"candidates":[{"finishReason":%q}]}`, tc.reason)
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatOpenAI, DisablePing: true, IsStream: true, ShouldIncludeUsage: true,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-argon"},
+			}
+			body := "data: " + `{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}` + "\n\n"
+			if tc.reason != "" {
+				body += "data: " + candidate + "\n\n"
+			}
+			body += "data: " + `{"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2,"totalTokenCount":11}}` + "\n\n"
+			_, apiErr := GeminiChatStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body)), StatusCode: http.StatusOK})
+			require.Nil(t, apiErr)
+			var finishes []string
+			var text strings.Builder
+			lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n\n")
+			require.GreaterOrEqual(t, len(lines), 3)
+			require.Equal(t, "data: [DONE]", lines[len(lines)-1])
+			for _, line := range lines[:len(lines)-1] {
+				var chunk dto.ChatCompletionsStreamResponse
+				require.NoError(t, common.UnmarshalJsonStr(strings.TrimPrefix(line, "data: "), &chunk))
+				for _, choice := range chunk.Choices {
+					text.WriteString(choice.Delta.GetContentString())
+					if choice.FinishReason != nil {
+						assert.Empty(t, choice.Delta.GetContentString())
+						finishes = append(finishes, *choice.FinishReason)
+					}
+				}
+			}
+			assert.Equal(t, "partial", text.String())
+			assert.Equal(t, []string{tc.want}, finishes)
+			assert.Contains(t, lines[len(lines)-2], `"total_tokens":11`)
+
+			if tc.reason == "" {
+				return
+			}
+			w = httptest.NewRecorder()
+			c, _ = gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info = &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-argon"}}
+			_, apiErr = GeminiChatHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(candidate)), StatusCode: http.StatusOK})
+			require.Nil(t, apiErr)
+			var result dto.OpenAITextResponse
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &result))
+			require.Len(t, result.Choices, 1)
+			assert.Equal(t, tc.want, result.Choices[0].FinishReason)
+		})
+	}
+}
+
 func TestGeminiChatStreamEstimateMatchesSettlement(t *testing.T) {
 	old := constant.StreamingTimeout
 	constant.StreamingTimeout = 30

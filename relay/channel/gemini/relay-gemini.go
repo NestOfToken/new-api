@@ -309,6 +309,15 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 	return relayconvert.StreamResponseGeminiChat2OpenAI(geminiResponse)
 }
 
+// Preserve these distinct Gemini rejections only on the Chat Completions wire.
+// Other protocols rely on relaykit's normalized finish reasons.
+func chatFinishReason(upstream *string, mapped string) string {
+	if upstream != nil && (*upstream == "SAFETY" || *upstream == "PROHIBITED_CONTENT") {
+		return *upstream
+	}
+	return mapped
+}
+
 func handleStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.ChatCompletionsStreamResponse) error {
 	streamData, err := common.Marshal(resp)
 	if err != nil {
@@ -435,6 +444,9 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 				hasUpstreamFinish = true
 				if upstreamNonStopReason == "" {
 					upstreamNonStopReason = *choice.FinishReason
+					if info.RelayFormat == types.RelayFormatOpenAI {
+						upstreamNonStopReason = chatFinishReason(geminiResponse.Candidates[choiceIdx].FinishReason, upstreamNonStopReason)
+					}
 				}
 				choice.FinishReason = nil
 			}
@@ -601,6 +613,10 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
+		for i := range fullTextResponse.Choices {
+			choice := &fullTextResponse.Choices[i]
+			choice.FinishReason = chatFinishReason(geminiResponse.Candidates[i].FinishReason, choice.FinishReason)
+		}
 		responseBody, err = common.Marshal(fullTextResponse)
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
