@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -579,6 +580,35 @@ func GetUserTopUps(c *gin.Context) {
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(topups)
 	common.ApiSuccess(c, pageInfo)
+}
+
+func GetTopUpNotifications(c *gin.Context) {
+	config, err := model.GetTopUpNotifications()
+	if err != nil {
+		common.ApiErrorT(c, "Failed to load settings")
+		return
+	}
+	common.ApiSuccess(c, config)
+}
+
+func UpdateTopUpNotifications(c *gin.Context) {
+	var config model.TopUpNotificationConfig
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 512<<10))
+	if err != nil || common.Unmarshal(body, &config) != nil {
+		common.ApiErrorT(c, "Invalid top-up notification rules")
+		return
+	}
+	saved, err := model.SaveTopUpNotifications(config)
+	if err != nil {
+		var msg *common.Message
+		if errors.As(err, &msg) {
+			common.ApiError(c, msg)
+		} else {
+			common.ApiErrorT(c, "Failed to save configuration")
+		}
+		return
+	}
+	common.ApiSuccess(c, saved)
 }
 
 // GetAllTopUps 管理员获取全平台充值记录

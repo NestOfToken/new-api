@@ -21,8 +21,17 @@ import type { AxiosRequestConfig } from 'axios'
 import type { PermissionCatalog } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import type { CustomOAuthBinding } from '@/lib/oauth'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
+import { isUserDeleted } from './constants'
+import type {
+  NotificationConfig,
+  NotificationSettings,
+  NotificationUser,
+} from './lib/top-up-notifications'
 import type {
   User,
   GetUsersParams,
@@ -47,6 +56,62 @@ function securityProofConfig(proofToken?: string): AxiosRequestConfig {
 // ============================================================================
 // User Management APIs
 // ============================================================================
+
+const notificationsURL = '/api/user/topup/notifications'
+
+export async function getTopUpNotifications(): Promise<NotificationConfig> {
+  const response =
+    await api.get<ApiResponse<NotificationConfig>>(notificationsURL)
+  const config = requireServerSuccess(response.data).data
+  if (
+    !config ||
+    !Array.isArray(config.rules) ||
+    !Array.isArray(config.users) ||
+    !config.version
+  ) {
+    throw createServerError({
+      message_key: 'Invalid top-up notification rules',
+    })
+  }
+  return config
+}
+
+export async function saveTopUpNotifications(
+  settings: NotificationSettings
+): Promise<void> {
+  const response = await api.put<ApiResponse<NotificationConfig>>(
+    notificationsURL,
+    settings
+  )
+  if (!response.data?.success) throw createServerError(response.data)
+}
+
+export async function searchNotificationUsers(
+  keyword: string
+): Promise<NotificationUser[]> {
+  const pageSize = 50
+  const response = requireServerSuccess(
+    await searchUsers({ keyword, page_size: pageSize })
+  )
+  const items = response.data?.items ?? []
+  const users = items.filter((user) => !isUserDeleted(user))
+  // Numeric search also returns partial name and email matches, which may
+  // push the exact account beyond the first page.
+  const id = Number(keyword)
+  if (
+    items.length === pageSize &&
+    Number.isSafeInteger(id) &&
+    id > 0 &&
+    String(id) === keyword &&
+    !users.some((user) => user.id === id)
+  ) {
+    const exact = await getUser(id).catch(() => undefined)
+    if (exact?.success && exact.data?.id === id && !isUserDeleted(exact.data)) {
+      users.unshift(exact.data)
+    }
+  }
+  return users.map(({ id, username }) => ({ id, username }))
+}
 
 /**
  * Get paginated users list

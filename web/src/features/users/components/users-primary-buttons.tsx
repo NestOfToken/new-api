@@ -20,11 +20,14 @@ import { Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import { useIsAdmin } from '@/hooks/use-admin'
 
+import { TopUpNotifications } from './top-up-notifications'
 import { useUsers } from './users-provider'
 
 export function UsersPrimaryButtons() {
   const { t } = useTranslation()
+  const isAdmin = useIsAdmin()
   const { setOpen, setCurrentRow } = useUsers()
 
   const handleCreate = () => {
@@ -33,7 +36,8 @@ export function UsersPrimaryButtons() {
   }
 
   return (
-    <div className='flex gap-2'>
+    <div className='flex flex-wrap gap-2'>
+      {isAdmin && <TopUpNotifications />}
       <Button size='sm' onClick={handleCreate}>
         <Plus className='h-4 w-4' />
         {t('Add User')}

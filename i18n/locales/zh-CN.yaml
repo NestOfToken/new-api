@@ -80,6 +80,11 @@ notify.quota_low_title: "您的额度即将用尽"
 notify.subscription_quota_low_title: "您的订阅额度即将用尽"
 notify.quota_low_bark: "{{.Prompt}}，剩余额度：{{.Quota}}，请及时充值"
 notify.quota_low_gotify: "{{.Prompt}}，当前剩余额度为 {{.Quota}}，请及时充值。"
+notify.topup_title: "【{{.Site}}】{{.User}} 充值到账 {{.Amount}}"
+notify.topup_body: "充值用户 {{.User}}（ID {{.ID}}）<br>订单金额 {{.Amount}}<br>支付方式 {{.Method}}<br>到账时间 {{.Time}}<br>当前余额 {{.Balance}}"
+notify.topup_alipay: "支付宝"
+notify.topup_wechat: "微信支付"
+notify.topup_daily: "<br>当日支付宝及微信充值合计 {{.Total}}"
 notify.quota_low_email: "{{.Prompt}}，当前剩余额度为 {{.Quota}}，为了不影响您的使用，请及时充值。<br/>充值链接：<a href='{{.Link}}'>{{.Link}}</a>"
 
 # Channel notices sent to administrators who receive them and to model update watchers

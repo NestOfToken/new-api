@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,6 +30,86 @@ func nativePaymentTestOrder(userID int, reference string) *NativePaymentOrder {
 
 func nativePaymentTestEvidence(order *NativePaymentOrder) NativePaymentEvidence {
 	return NativePaymentEvidence{TradeNo: order.TradeNo, Provider: order.Provider, MerchantID: order.MerchantID, AppID: order.AppID, ProviderTradeNo: "official-" + order.TradeNo, Currency: order.Currency, AmountCents: order.AmountCents}
+}
+
+func TestTopUpNotificationUsesChargedPrecisionAndSkipsReplays(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+	previousQueue, previousLanguage := queueTopUpEmails, common.DefaultLanguage
+	common.DefaultLanguage = i18n.LangZhCN
+	t.Cleanup(func() {
+		queueTopUpEmails, common.DefaultLanguage = previousQueue, previousLanguage
+		require.NoError(t, DB.Delete(&Option{Key: topUpNotificationKey}).Error)
+	})
+	user := insertUserForPaymentGuardTest(t, 511, 0)
+	_, err := SaveTopUpNotifications(TopUpNotificationConfig{Version: "0", Rules: []TopUpNotificationRule{
+		{UserIDs: []int{user.Id}, Enabled: true, Emails: []string{"ops@example.org"}, MinAmount: 10},
+	}})
+	require.NoError(t, err)
+	var messages []string
+	queueTopUpEmails = func(_ int, _ []string, subject, body string) {
+		assert.Contains(t, subject, "充值到账 10.00")
+		messages = append(messages, body)
+	}
+	order := createEpayTestOrder(t, user.Id, "epay-rounding", PaymentProviderEpay, common.TopUpStatusPending)
+	require.NoError(t, DB.Model(&order).Update("money", 9.999).Error)
+	for range 2 {
+		_, err = RechargeEpay(order.TradeNo, "<method>", "")
+		require.NoError(t, err)
+	}
+	require.Len(t, messages, 1)
+	assert.Contains(t, messages[0], "&lt;method&gt;")
+	order = createEpayTestOrder(t, user.Id, "admin-completion", PaymentProviderEpay, common.TopUpStatusPending)
+	for range 2 {
+		require.NoError(t, ManualCompleteTopUp(order.TradeNo, ""))
+	}
+	assert.Len(t, messages, 2)
+}
+
+func TestTopUpNotificationRecipientValidation(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&Option{}))
+	t.Cleanup(func() {
+		require.NoError(t, DB.Delete(&Option{Key: topUpNotificationKey}).Error)
+	})
+	require.Error(t, UpdateOption(topUpNotificationKey, "{}"))
+	require.Error(t, UpdateOptionsBulk(map[string]string{"topupnotificationrules ": "{}"}))
+	alice := User{Username: "alice", AffCode: "alice", Status: common.UserStatusEnabled}
+	bob := User{Username: "bob", AffCode: "bob", Status: common.UserStatusEnabled}
+	require.NoError(t, DB.Create(&alice).Error)
+	require.NoError(t, DB.Create(&bob).Error)
+	config := TopUpNotificationConfig{Version: "0", Rules: []TopUpNotificationRule{
+		{UserIDs: []int{alice.Id, bob.Id}, Enabled: true, Emails: []string{"shared@example.org"}},
+		{UserIDs: []int{bob.Id}, Enabled: true, Emails: []string{"bob-only@example.org"}},
+	}}
+	for _, invalid := range []TopUpNotificationRule{
+		{UserIDs: []int{}, Emails: []string{"a@example.org"}},
+		{UserIDs: []int{alice.Id}, Emails: []string{"a@example.org"}, MinAmount: -1},
+		{UserIDs: []int{alice.Id}, Emails: []string{"a@example.org"}, MinAmount: 0.001},
+		{UserIDs: []int{alice.Id}, Emails: []string{"bad"}},
+		{UserIDs: []int{alice.Id}, Emails: []string{"One <one@example.org>"}},
+		{UserIDs: []int{alice.Id}, Emails: []string{"a@example.org;other@example.org"}},
+		{UserIDs: []int{alice.Id}, Emails: []string{"a@example.org\r\nBcc: other@example.org"}},
+		{UserIDs: []int{alice.Id}, Emails: []string{"a@example.org", "A@example.org"}},
+	} {
+		_, err := SaveTopUpNotifications(TopUpNotificationConfig{Version: "0", Rules: []TopUpNotificationRule{invalid}})
+		require.ErrorContains(t, err, "Invalid top-up notification rules")
+	}
+	saved, err := SaveTopUpNotifications(config)
+	require.NoError(t, err)
+	require.NoError(t, DB.Model(&alice).Update("username", "new-alice").Error)
+	reloaded, err := GetTopUpNotifications()
+	require.NoError(t, err)
+	assert.Equal(t, saved.Version, reloaded.Version)
+	require.Len(t, reloaded.Users, 2)
+	assert.Equal(t, "new-alice", reloaded.Users[0].Username)
+	assert.Equal(t, []string{"shared@example.org"}, reloaded.recipients(alice.Id, 1))
+	assert.Equal(t, []string{"shared@example.org", "bob-only@example.org"}, reloaded.recipients(bob.Id, 1))
+	assert.Empty(t, reloaded.recipients(bob.Id+1, 1))
+	require.NoError(t, DB.Delete(&bob).Error)
+	_, err = SaveTopUpNotifications(reloaded.TopUpNotificationConfig)
+	require.ErrorContains(t, err, "Some selected users no longer exist")
 }
 
 // This is the v1.0.0-rc.47 SubscriptionPlan schema: git diff between that
@@ -112,7 +193,7 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			SetNativePaymentWalletMode(true)
 			common.RedisEnabled, common.BatchUpdateEnabled = false, false
-			models := []any{&NativePaymentBill{}, &NativePaymentRefund{}, &NativePaymentOrder{}, &TopUp{}, &SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPlan{}, &User{}}
+			models := []any{&NativePaymentBill{}, &NativePaymentRefund{}, &NativePaymentOrder{}, &TopUp{}, &SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPlan{}, &User{}, &Option{}}
 			t.Cleanup(func() {
 				for _, model := range models {
 					require.NoError(t, db.Migrator().DropTable(model))
@@ -174,6 +255,36 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 
 			user := User{Username: "native-pay-test", Status: common.UserStatusEnabled, Quota: 0}
 			require.NoError(t, db.Create(&user).Error)
+			require.NoError(t, i18n.Init())
+			config, err := GetTopUpNotifications()
+			require.NoError(t, err)
+			require.Empty(t, config.Rules)
+			config.Rules = []TopUpNotificationRule{
+				{UserIDs: []int{user.Id}, Enabled: true, Emails: []string{"ops@example.org"}, MinAmount: 19.90},
+				{UserIDs: []int{user.Id}, Enabled: true, Emails: []string{"OPS@example.org", "team@example.org"}},
+				{UserIDs: []int{user.Id}, Enabled: true, Emails: []string{"large@example.org"}, MinAmount: 19.91},
+				{UserIDs: []int{user.Id}, Enabled: false, Emails: []string{"disabled@example.org"}},
+			}
+			saved, err := SaveTopUpNotifications(config.TopUpNotificationConfig)
+			require.NoError(t, err)
+			require.Len(t, saved.Users, 1)
+			assert.Equal(t, user.Username, saved.Users[0].Username)
+			_, err = SaveTopUpNotifications(config.TopUpNotificationConfig)
+			require.ErrorContains(t, err, "Notification rules changed")
+			originalQueue := queueTopUpEmails
+			t.Cleanup(func() { queueTopUpEmails = originalQueue })
+			var mailMu sync.Mutex
+			var messages []string
+			queueTopUpEmails = func(id int, recipients []string, subject, body string) {
+				mailMu.Lock()
+				defer mailMu.Unlock()
+				assert.Equal(t, user.Id, id)
+				assert.Equal(t, []string{"ops@example.org", "team@example.org"}, recipients)
+				assert.Contains(t, subject, user.Username)
+				assert.Contains(t, subject, "¥19.90")
+				assert.Contains(t, body, i18n.Translate("", i18n.MsgTopUpNotificationWeChat))
+				messages = append(messages, body)
+			}
 			order, created, err := CreateNativePaymentOrder(nativePaymentTestOrder(user.Id, "native-topup"))
 			require.NoError(t, err)
 			require.True(t, created)
@@ -213,6 +324,7 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, NativePaymentPaid, paid.PaymentState)
 			assert.Equal(t, NativeFulfillmentPending, paid.FulfillmentState)
+			assert.Empty(t, messages, "payment evidence alone does not credit the wallet")
 
 			previousThreshold := common.QuotaRemindThreshold
 			common.QuotaRemindThreshold = order.CreditQuota
@@ -247,6 +359,8 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			require.NotNil(t, topup)
 			assert.Equal(t, common.TopUpStatusSuccess, topup.Status)
 			assert.Equal(t, "native_wechat", topup.PaymentProvider)
+			require.Len(t, messages, 1, "concurrent fulfillment queues one email per recipient")
+			assert.Equal(t, 2, strings.Count(messages[0], "¥19.90"), "order and daily total")
 			_, err = PrepareNativePaymentRefund(order.TradeNo, "unsafe-refund", 1)
 			assert.ErrorIs(t, err, ErrNativeRefundReview)
 
@@ -274,6 +388,7 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			assert.False(t, due, "replayed and failed deliveries must leave an existing reminder in place")
 			assert.ErrorIs(t, FulfillNativePayment(other.TradeNo), ErrNativePaymentInvalid)
+			assert.Len(t, messages, 1, "rolled-back credits must not notify")
 			require.NoError(t, db.Model(&user).Update("status", common.UserStatusEnabled).Error)
 			common.QuotaRemindThreshold = other.CreditQuota + 1
 			require.NoError(t, FulfillNativePayment(other.TradeNo))
@@ -295,6 +410,10 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			require.NoError(t, MarkNativePaymentPaid(nativePaymentTestEvidence(subOrder)))
 			require.NoError(t, FulfillNativePayment(subOrder.TradeNo))
 			require.NoError(t, FulfillNativePayment(subOrder.TradeNo))
+			require.Len(t, messages, 2, "recovered credit notifies once, subscriptions never notify")
+			saved.Rules = []TopUpNotificationRule{}
+			_, err = SaveTopUpNotifications(saved.TopUpNotificationConfig)
+			require.NoError(t, err)
 			var subscriptions []UserSubscription
 			require.NoError(t, db.Where("user_id = ?", user.Id).Find(&subscriptions).Error)
 			require.Len(t, subscriptions, 1)
@@ -335,6 +454,7 @@ func TestNativePaymentDatabaseMatrix(t *testing.T) {
 			_, err = PrepareNativePaymentRefund(failedOrder.TradeNo, "new-refund", 1)
 			assert.ErrorIs(t, err, ErrNativeRefundReview, "terminal refunds cannot reuse their official request number")
 			require.NoError(t, FulfillNativePayment(failedOrder.TradeNo), "authoritative failed refund releases delivery")
+			assert.Len(t, messages, 2, "cleared rules take effect on the next credit")
 
 			// Native wallet mode must bypass Redis and the delayed database queue.
 			common.RedisEnabled, common.BatchUpdateEnabled = true, true

@@ -79,6 +79,11 @@ notify.quota_low_title: "Your quota is running low"
 notify.subscription_quota_low_title: "Your subscription quota is running low"
 notify.quota_low_bark: "{{.Prompt}}, remaining quota: {{.Quota}}. Please top up soon"
 notify.quota_low_gotify: "{{.Prompt}}. Your remaining quota is {{.Quota}}. Please top up soon."
+notify.topup_title: "[{{.Site}}] {{.User}} topped up {{.Amount}}"
+notify.topup_body: "User {{.User}} (ID {{.ID}})<br>Order amount {{.Amount}}<br>Payment method {{.Method}}<br>Credited at {{.Time}}<br>Current balance {{.Balance}}"
+notify.topup_alipay: "Alipay"
+notify.topup_wechat: "WeChat Pay"
+notify.topup_daily: "<br>Alipay and WeChat Pay top-ups for the day {{.Total}}"
 notify.quota_low_email: "{{.Prompt}}. Your remaining quota is {{.Quota}}. Top up soon to keep using the service.<br/>Top-up link: <a href='{{.Link}}'>{{.Link}}</a>"
 
 # Channel notices sent to administrators who receive them and to model update watchers

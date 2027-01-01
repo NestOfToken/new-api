@@ -58,6 +58,11 @@ interface MultiSelectProps {
   options: Option[]
   selected: string[]
   onChange: (values: string[]) => void
+  /** Fetch options by the typed label while keeping stable IDs as values. */
+  onSearchChange?: (query: string) => void
+  'aria-invalid'?: boolean
+  'aria-describedby'?: string
+  inputRef?: React.Ref<HTMLInputElement>
   placeholder?: string
   className?: string
   allowCreate?: boolean
@@ -123,7 +128,7 @@ function splitDraft(value: string): { completed: string[]; draft: string } {
  * Focus/border styling is inherited from `ComboboxChips`, which uses the same
  * tokens as `Input` so it stays visually consistent with other form fields.
  */
-export function MultiSelect(props: MultiSelectProps) {
+export function MultiSelect({ inputRef, ...props }: MultiSelectProps) {
   const { t } = useTranslation()
   const placeholder = props.placeholder ?? t('Select items...')
 
@@ -214,6 +219,7 @@ export function MultiSelect(props: MultiSelectProps) {
   const handleInputValueChange = (value: string) => {
     if (!props.allowCreate) {
       setInputValue(value)
+      props.onSearchChange?.(value)
       return
     }
     const parsed = splitDraft(value)
@@ -251,6 +257,7 @@ export function MultiSelect(props: MultiSelectProps) {
     // feel snappier and matches popular chip-style multiselects.
     if (next.length > props.selected.length) {
       setInputValue('')
+      props.onSearchChange?.('')
     }
   }
 
@@ -295,6 +302,9 @@ export function MultiSelect(props: MultiSelectProps) {
     <Combobox
       multiple
       items={items}
+      itemToStringLabel={
+        props.onSearchChange ? (item) => labelMap.get(item) ?? item : undefined
+      }
       value={props.selected}
       onValueChange={handleValueChange}
       inputValue={inputValue}
@@ -405,6 +415,9 @@ export function MultiSelect(props: MultiSelectProps) {
         </ComboboxValue>
         <ComboboxChipsInput
           id={props.id}
+          ref={inputRef}
+          aria-invalid={props['aria-invalid']}
+          aria-describedby={props['aria-describedby']}
           placeholder={
             props.selected.length === 0 && !props.renderSelectedSummary
               ? placeholder

@@ -182,6 +182,66 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 	}
 }
 
+func TestTopUpNotificationsRequireLiveAdminSession(t *testing.T) {
+	oldDB, oldLog, oldSecret := model.DB, model.LOG_DB, common.SessionSecret
+	t.Cleanup(func() { model.DB, model.LOG_DB, common.SessionSecret = oldDB, oldLog, oldSecret })
+	setupRelayRouterTestDB(t)
+	common.SessionSecret = "notification-session-test"
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.UserSession{}, &model.UserAccessToken{}, &model.AuditLog{}))
+	engine := gin.New()
+	SetApiRouter(engine)
+	access := map[int]string{}
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+		name := "member" + strconv.Itoa(role)
+		user := model.User{Id: role, Username: name, AffCode: name, Status: common.UserStatusEnabled, AuthVersion: 1, Role: role}
+		require.NoError(t, model.DB.Create(&user).Error)
+		session, err := service.CreateLoginSession(role, "password", "127.0.0.1", "notifications-test")
+		require.NoError(t, err)
+		access[role] = session.AccessToken
+	}
+	request := func(method, token, body string, status int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, "/api/user/topup/notifications", strings.NewReader(body))
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, r)
+		require.Equal(t, status, w.Code, w.Body.String())
+		if status == http.StatusOK {
+			assert.Contains(t, w.Header().Get("Cache-Control"), "no-store")
+		} else {
+			assert.NotContains(t, w.Body.String(), "admin@example.org")
+		}
+		return w.Body.String()
+	}
+	admin := access[common.RoleAdminUser]
+	raw := model.AccessTokenPrefix + strings.Repeat("x", 43)
+	pat := &model.UserAccessToken{Name: "test", TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+	require.NoError(t, pat.SetScopes([]string{"billing:read", "billing:write", "user:read", "user:write"}))
+	require.NoError(t, model.CreateUserAccessToken(common.RoleAdminUser, pat, service.AccessTokenMaxPerUser))
+	const body = `{"version":"0","rules":[{"user_ids":[1],"enabled":true,"emails":["admin@example.org"],"min_amount":5}]}`
+	assert.Contains(t, request("GET", admin, "", 200), `"rules":[]`)
+	assert.Contains(t, request("PUT", admin, body, 200), `"success":true`)
+	for _, method := range []string{"GET", "PUT"} {
+		request(method, "", body, 401)
+		request(method, access[common.RoleCommonUser], body, 403)
+		assert.Contains(t, request(method, raw, body, 403), "AUTH_SESSION_REQUIRED")
+	}
+	result := request("GET", access[common.RoleRootUser], "", 200)
+	assert.Contains(t, result, "admin@example.org")
+	assert.Contains(t, result, `"username":"member1"`)
+	assert.Contains(t, request("PUT", admin, body, 200), "Notification rules changed")
+	assert.Contains(t, request("PUT", admin, `{"version":"0"}`, 200), "Invalid top-up notification rules")
+	identity, err := service.ParseAccessToken(admin)
+	require.NoError(t, err)
+	_, err = model.RevokeUserSession(identity.UserID, identity.SessionID, "logout")
+	require.NoError(t, err)
+	request("GET", admin, "", 401)
+	request("PUT", admin, body, 401)
+}
+
 func TestAccessTokenCatalogCoversEveryPermission(t *testing.T) {
 	catalog := service.AccessTokenCatalog(1, common.RoleRootUser)
 	scopes := map[string]bool{}

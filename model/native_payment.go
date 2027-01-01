@@ -248,7 +248,8 @@ func MarkNativePaymentPaid(e NativePaymentEvidence) error {
 }
 
 func FulfillNativePayment(tradeNo string) error {
-	var creditedUserID, groupUserID int
+	var groupUserID int
+	var credited *TopUp
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var order NativePaymentOrder
 		if err := lockForUpdate(tx).Where("trade_no = ?", tradeNo).First(&order).Error; err != nil {
@@ -272,7 +273,8 @@ func FulfillNativePayment(tradeNo string) error {
 		}
 		// Claim and grant in one transaction. This remains a compare-and-swap
 		// even on SQLite, where SELECT FOR UPDATE is unavailable.
-		claim := tx.Model(&order).Where("fulfillment_state = ?", NativeFulfillmentPending).Updates(map[string]any{"fulfillment_state": NativeFulfillmentComplete, "completed_at": common.GetTimestamp(), "last_error": ""})
+		completedAt := common.GetTimestamp()
+		claim := tx.Model(&order).Where("fulfillment_state = ?", NativeFulfillmentPending).Updates(map[string]any{"fulfillment_state": NativeFulfillmentComplete, "completed_at": completedAt, "last_error": ""})
 		if claim.Error != nil {
 			return claim.Error
 		}
@@ -287,14 +289,15 @@ func FulfillNativePayment(tradeNo string) error {
 			if err := creditTopUpQuota(tx, order.UserID, order.CreditQuota, nil); err != nil {
 				return err
 			}
-			update := tx.Model(&TopUp{}).Where("trade_no = ? AND payment_provider = ? AND status = ?", order.TradeNo, provider, common.TopUpStatusPending).Updates(map[string]any{"status": common.TopUpStatusSuccess, "complete_time": common.GetTimestamp()})
+			update := tx.Model(&TopUp{}).Where("trade_no = ? AND payment_provider = ? AND status = ?", order.TradeNo, provider, common.TopUpStatusPending).Updates(map[string]any{"status": common.TopUpStatusSuccess, "complete_time": completedAt})
 			if update.Error != nil {
 				return update.Error
 			}
 			if update.RowsAffected != 1 {
 				return ErrNativePaymentConflict
 			}
-			creditedUserID = order.UserID
+			credited = &TopUp{UserId: order.UserID, Money: float64(order.AmountCents) / 100,
+				PaymentProvider: provider, PaymentMethod: order.Provider, CompleteTime: completedAt}
 			return nil
 		}
 		var plan SubscriptionPlan
@@ -331,8 +334,9 @@ func FulfillNativePayment(tradeNo string) error {
 	if err != nil {
 		return err
 	}
-	if creditedUserID > 0 {
-		rearmWalletQuotaReminderIfRecovered(creditedUserID)
+	if credited != nil {
+		rearmWalletQuotaReminderIfRecovered(credited.UserId)
+		notifyTopUp(*credited)
 	}
 	if groupUserID > 0 {
 		refreshSubscriptionUserGroupCache(groupUserID, "native payment")

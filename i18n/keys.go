@@ -117,6 +117,15 @@ const (
 	MsgNotifyQuotaLowEmail             = "notify.quota_low_email"
 )
 
+// Wallet credit notices use the platform language for external recipients.
+const (
+	MsgTopUpNotificationTitle  = "notify.topup_title"
+	MsgTopUpNotificationBody   = "notify.topup_body"
+	MsgTopUpNotificationDaily  = "notify.topup_daily"
+	MsgTopUpNotificationAlipay = "notify.topup_alipay"
+	MsgTopUpNotificationWeChat = "notify.topup_wechat"
+)
+
 // Channel notices sent to administrators who receive them and to model update
 // watchers
 const (
