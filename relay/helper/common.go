@@ -332,7 +332,10 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 		return
 	}
 	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
-	Done(c)
+	// Gemini native streams end at EOF without a Chat Completions sentinel.
+	if format != types.RelayFormatGemini {
+		Done(c)
+	}
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

@@ -36,6 +36,9 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	if apiErr := geminiSafetyError(c, info, responseBody, &geminiResponse); apiErr != nil {
+		return nil, apiErr
+	}
 	info.ObserveResponseModel(ojson.GetBytes(responseBody, "modelVersion").Str)
 	var grounding geminiGroundingCounter
 	grounding.observe(&geminiResponse)
@@ -175,10 +178,10 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		}
 		return write(data)
 	})
-	if isGeminiDownstreamStop(c, info) {
+	if apiErr != nil || isGeminiDownstreamStop(c, info) {
 		return usage, apiErr
 	}
-	if apiErr == nil && !receivedUsage && usage != nil && usage.BillingUsage != nil && usage.BillingUsage.Estimated {
+	if !receivedUsage && usage != nil && usage.BillingUsage != nil && usage.BillingUsage.Estimated {
 		if terminal == "" {
 			// No finishReason was received. Do not invent a successful finish.
 			terminal = "{}"

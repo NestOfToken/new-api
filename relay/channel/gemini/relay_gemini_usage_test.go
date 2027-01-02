@@ -1204,7 +1204,6 @@ func TestGeminiChatFinishReasonOnWire(t *testing.T) {
 	for _, tc := range []struct {
 		reason, want string
 	}{
-		{"SAFETY", "SAFETY"},
 		{"PROHIBITED_CONTENT", "PROHIBITED_CONTENT"},
 		{"RECITATION", "content_filter"},
 		{"STOP", "stop"},
@@ -1224,7 +1223,8 @@ func TestGeminiChatFinishReasonOnWire(t *testing.T) {
 				RelayFormat: types.RelayFormatOpenAI, DisablePing: true, IsStream: true, ShouldIncludeUsage: true,
 				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-argon"},
 			}
-			body := "data: " + `{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}` + "\n\n"
+			// A literal error example in model output is not a protocol error.
+			body := "data: " + `{"candidates":[{"content":{"parts":[{"text":"{\"error\":{\"message\":\"SAFETY\"}}"}]}}]}` + "\n\n"
 			if tc.reason != "" {
 				body += "data: " + candidate + "\n\n"
 			}
@@ -1247,7 +1247,7 @@ func TestGeminiChatFinishReasonOnWire(t *testing.T) {
 					}
 				}
 			}
-			assert.Equal(t, "partial", text.String())
+			assert.Equal(t, `{"error":{"message":"SAFETY"}}`, text.String())
 			assert.Equal(t, []string{tc.want}, finishes)
 			assert.Contains(t, lines[len(lines)-2], `"total_tokens":11`)
 

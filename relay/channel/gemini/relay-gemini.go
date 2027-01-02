@@ -309,13 +309,44 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 	return relayconvert.StreamResponseGeminiChat2OpenAI(geminiResponse)
 }
 
-// Preserve these distinct Gemini rejections only on the Chat Completions wire.
-// Other protocols rely on relaykit's normalized finish reasons.
+// SAFETY is a failed request. Other finish reasons keep their wire mapping.
 func chatFinishReason(upstream *string, mapped string) string {
-	if upstream != nil && (*upstream == "SAFETY" || *upstream == "PROHIBITED_CONTENT") {
+	if upstream != nil && *upstream == "PROHIBITED_CONTENT" {
 		return *upstream
 	}
 	return mapped
+}
+
+// Gemini proxies can send an error envelope inside an HTTP 200 generation.
+// Inspect only protocol fields. Text in a candidate (including tool output)
+// must never be able to turn a successful generation into a free request.
+func geminiSafetyError(c *gin.Context, info *relaycommon.RelayInfo, data []byte, response *dto.GeminiChatResponse) *types.NewAPIError {
+	blocked := false
+	if feedback := response.PromptFeedback; feedback != nil && feedback.BlockReason != nil {
+		blocked = strings.EqualFold(*feedback.BlockReason, "SAFETY")
+	}
+	for _, candidate := range response.Candidates {
+		if candidate.FinishReason != nil && strings.EqualFold(*candidate.FinishReason, "SAFETY") {
+			blocked = true
+			break
+		}
+	}
+	if envelope := ojson.GetBytes(data, "error"); envelope.IsObject() {
+		for _, field := range []string{"message", "code", "status", "reason"} {
+			if strings.EqualFold(strings.TrimSpace(envelope.Get(field).Str), "SAFETY") {
+				blocked = true
+				break
+			}
+		}
+	}
+	if !blocked {
+		return nil
+	}
+	info.PerformanceBusinessRejection = true
+	common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_block_reason=SAFETY")
+	return types.WithOpenAIError(types.OpenAIError{
+		Message: "SAFETY", Type: "upstream_error", Code: http.StatusBadRequest,
+	}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 }
 
 func handleStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.ChatCompletionsStreamResponse) error {
@@ -340,6 +371,7 @@ func handleFinalStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.Ch
 }
 
 func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response, callback func(data string, geminiResponse *dto.GeminiChatResponse) bool) (*dto.Usage, *types.NewAPIError) {
+	var rejection *types.NewAPIError
 	var inlineOutput geminiInlineOutput
 	var streamErr error
 	var accumulatedUsageMetadata *dto.GeminiUsageMetadata
@@ -356,9 +388,14 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	}
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var geminiResponse dto.GeminiChatResponse
-		if err := decodeGeminiGeneration(common.StringToByteSlice(data), &geminiResponse); err != nil {
+		raw := common.StringToByteSlice(data)
+		if err := decodeGeminiGeneration(raw, &geminiResponse); err != nil {
 			streamErr = fmt.Errorf("unmarshal Gemini stream response: %w", err)
 			sr.Stop(streamErr)
+			return
+		}
+		if rejection = geminiSafetyError(c, info, raw, &geminiResponse); rejection != nil {
+			sr.Stop(rejection)
 			return
 		}
 
@@ -372,7 +409,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				continue
 			}
 			switch *candidate.FinishReason {
-			case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
+			case "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
 				info.PerformanceBusinessRejection = true
 			}
 			info.StreamStatus.MarkCompleted()
@@ -401,6 +438,11 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 	}, opts...)
 	info.StreamStatus.RequireTerminal()
+	// The controller owns the error response and refunds the reservation.
+	// Neither partial text nor a previous usage snapshot can settle this turn.
+	if rejection != nil {
+		return nil, rejection
+	}
 
 	var usage *dto.Usage
 	if accumulatedUsageMetadata != nil {
@@ -571,6 +613,9 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	err = decodeGeminiGeneration(responseBody, &geminiResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	if apiErr := geminiSafetyError(c, info, responseBody, &geminiResponse); apiErr != nil {
+		return nil, apiErr
 	}
 	info.ObserveResponseModel(ojson.GetBytes(responseBody, "modelVersion").Str)
 	var grounding geminiGroundingCounter

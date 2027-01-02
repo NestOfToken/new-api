@@ -11,7 +11,9 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -19,6 +21,91 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGeminiSafetyFailure(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+
+	const partial = `data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"trafficType":"ON_DEMAND"}}` + "\n\n"
+	const failure = `{"error":{"message":"SAFETY","type":"upstream_error","param":"","code":400}}`
+	const finish = `{"candidates":[{"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":92,"candidatesTokenCount":4,"totalTokenCount":96}}`
+	const blocked = `{"promptFeedback":{"blockReason":"SAFETY"}}`
+	for _, endpoint := range []struct {
+		format types.RelayFormat
+		mode   int
+		path   string
+	}{
+		{types.RelayFormatGemini, relayconstant.RelayModeGemini, "/v1beta/models/gemini-4-argon:streamGenerateContent"},
+		{types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions, "/v1/chat/completions"},
+		{types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses, "/v1/responses"},
+	} {
+		for _, tc := range []struct {
+			name            string
+			wire            string
+			stream, started bool
+		}{
+			{"error before DONE", partial + "data: " + failure + "\n\ndata: [DONE]\n\n", true, true},
+			{"error at EOF", partial + "data: " + failure + "\n\n", true, true},
+			{"finish with usage", partial + "data: " + finish + "\n\n", true, true},
+			{"first frame blocked", "data: " + blocked + "\n\n", true, false},
+			{"nonstream", finish, false, false},
+		} {
+			t.Run(string(endpoint.format)+"/"+tc.name, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, endpoint.path, nil)
+				reservation := &recordedSettlement{}
+				info := &relaycommon.RelayInfo{
+					RelayMode: endpoint.mode, RelayFormat: endpoint.format, RequestURLPath: endpoint.path,
+					DisablePing: true, IsStream: tc.stream, ShouldIncludeUsage: true, Billing: reservation,
+					ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-argon"},
+				}
+				info.SetEstimatePromptTokens(92)
+				usage, apiErr := (&gemini.Adaptor{}).DoResponse(c, &http.Response{
+					Body: io.NopCloser(strings.NewReader(tc.wire)), StatusCode: http.StatusOK,
+				}, info)
+				require.NotNil(t, apiErr)
+				assert.Nil(t, usage)
+				assert.True(t, types.IsSkipRetryError(apiErr))
+				assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+				assert.Equal(t, "stop", service.DecideRelayRetry(c, apiErr, 3).Action)
+				apiErr = RefundFailedRequestBilling(c, info, apiErr)
+				assert.True(t, reservation.refunded)
+				assert.Empty(t, reservation.settled)
+				require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				assert.Equal(t, "SAFETY", apiErr.ToOpenAIError().Message)
+				assert.Equal(t, 400, apiErr.ToOpenAIError().Code)
+				if tc.stream {
+					assert.True(t, info.StreamStatus.ResponseFailed())
+				}
+				require.Equal(t, tc.started, c.Writer.Written())
+				if !tc.started {
+					assert.Empty(t, w.Body.String())
+					return
+				}
+				helper.StreamErrorData(c, endpoint.format, apiErr)
+				body := w.Body.String()
+				assert.Contains(t, body, "partial")
+				assert.NotContains(t, body, `"finish_reason":"stop"`)
+				assert.NotContains(t, body, `"total_tokens":96`)
+				assert.NotContains(t, body, `"promptTokenCount"`)
+				if endpoint.format == types.RelayFormatOpenAIResponses {
+					assert.Contains(t, body, "event: response.failed")
+					assert.Contains(t, body, `"message":"SAFETY"`)
+					assert.NotContains(t, body, "event: response.completed")
+					assert.NotContains(t, body, "[DONE]")
+					return
+				}
+				assert.Equal(t, 1, strings.Count(body, `"error":`))
+				assert.Contains(t, body, `"message":"SAFETY"`)
+				assert.Contains(t, body, `"code":400`)
+				assert.NotContains(t, body, `"usage":{`)
+				assert.Equal(t, endpoint.format == types.RelayFormatOpenAI, strings.Contains(body, "[DONE]"))
+			})
+		}
+	}
+}
 
 // A stream the upstream ends without a single event is refunded only on a
 // channel that does not charge such failures, and it is logged even with
