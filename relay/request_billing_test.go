@@ -27,10 +27,19 @@ func TestGeminiSafetyFailure(t *testing.T) {
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = old })
 
+	for _, reason := range []string{"SAFETY", "PROHIBITED_CONTENT"} {
+		t.Run(reason, func(t *testing.T) {
+			testGeminiSafetyFailure(t, reason)
+		})
+	}
+}
+
+func testGeminiSafetyFailure(t *testing.T, reason string) {
+	t.Helper()
 	const partial = `data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}],"usageMetadata":{"trafficType":"ON_DEMAND"}}` + "\n\n"
-	const failure = `{"error":{"message":"SAFETY","type":"upstream_error","param":"","code":400}}`
-	const finish = `{"candidates":[{"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":92,"candidatesTokenCount":4,"totalTokenCount":96}}`
-	const blocked = `{"promptFeedback":{"blockReason":"SAFETY"}}`
+	failure := `{"error":{"message":"` + reason + `","type":"upstream_error","param":"","code":400}}`
+	finish := `{"candidates":[{"finishReason":"` + reason + `"}],"usageMetadata":{"promptTokenCount":92,"candidatesTokenCount":4,"totalTokenCount":96}}`
+	blocked := `{"promptFeedback":{"blockReason":"` + reason + `"}}`
 	for _, endpoint := range []struct {
 		format types.RelayFormat
 		mode   int
@@ -48,7 +57,9 @@ func TestGeminiSafetyFailure(t *testing.T) {
 			{"error before DONE", partial + "data: " + failure + "\n\ndata: [DONE]\n\n", true, true},
 			{"error at EOF", partial + "data: " + failure + "\n\n", true, true},
 			{"finish with usage", partial + "data: " + finish + "\n\n", true, true},
+			{"finish without usage", partial + `data: {"candidates":[{"finishReason":"` + reason + `"}]}` + "\n\n", true, true},
 			{"first frame blocked", "data: " + blocked + "\n\n", true, false},
+			{"first frame error", "data: " + failure + "\n\n", true, false},
 			{"nonstream", finish, false, false},
 		} {
 			t.Run(string(endpoint.format)+"/"+tc.name, func(t *testing.T) {
@@ -74,7 +85,8 @@ func TestGeminiSafetyFailure(t *testing.T) {
 				assert.True(t, reservation.refunded)
 				assert.Empty(t, reservation.settled)
 				require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
-				assert.Equal(t, "SAFETY", apiErr.ToOpenAIError().Message)
+				assert.Equal(t, reason, apiErr.ToOpenAIError().Message)
+				assert.Equal(t, "gemini_block_reason="+reason, common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason))
 				assert.Equal(t, 400, apiErr.ToOpenAIError().Code)
 				if tc.stream {
 					assert.True(t, info.StreamStatus.ResponseFailed())
@@ -90,15 +102,14 @@ func TestGeminiSafetyFailure(t *testing.T) {
 				assert.NotContains(t, body, `"finish_reason":"stop"`)
 				assert.NotContains(t, body, `"total_tokens":96`)
 				assert.NotContains(t, body, `"promptTokenCount"`)
+				assert.Contains(t, body, `"message":"`+reason+`"`)
 				if endpoint.format == types.RelayFormatOpenAIResponses {
 					assert.Contains(t, body, "event: response.failed")
-					assert.Contains(t, body, `"message":"SAFETY"`)
 					assert.NotContains(t, body, "event: response.completed")
 					assert.NotContains(t, body, "[DONE]")
 					return
 				}
 				assert.Equal(t, 1, strings.Count(body, `"error":`))
-				assert.Contains(t, body, `"message":"SAFETY"`)
 				assert.Contains(t, body, `"code":400`)
 				assert.NotContains(t, body, `"usage":{`)
 				assert.Equal(t, endpoint.format == types.RelayFormatOpenAI, strings.Contains(body, "[DONE]"))

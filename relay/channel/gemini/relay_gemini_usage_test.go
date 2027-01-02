@@ -1204,7 +1204,6 @@ func TestGeminiChatFinishReasonOnWire(t *testing.T) {
 	for _, tc := range []struct {
 		reason, want string
 	}{
-		{"PROHIBITED_CONTENT", "PROHIBITED_CONTENT"},
 		{"RECITATION", "content_filter"},
 		{"STOP", "stop"},
 		{"MAX_TOKENS", "length"},
@@ -1224,7 +1223,7 @@ func TestGeminiChatFinishReasonOnWire(t *testing.T) {
 				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-argon"},
 			}
 			// A literal error example in model output is not a protocol error.
-			body := "data: " + `{"candidates":[{"content":{"parts":[{"text":"{\"error\":{\"message\":\"SAFETY\"}}"}]}}]}` + "\n\n"
+			body := "data: " + `{"candidates":[{"content":{"parts":[{"text":"{\"error\":{\"message\":\"SAFETY\"},\"finishReason\":\"PROHIBITED_CONTENT\"}"}]}}]}` + "\n\n"
 			if tc.reason != "" {
 				body += "data: " + candidate + "\n\n"
 			}
@@ -1247,7 +1246,7 @@ func TestGeminiChatFinishReasonOnWire(t *testing.T) {
 					}
 				}
 			}
-			assert.Equal(t, `{"error":{"message":"SAFETY"}}`, text.String())
+			assert.Equal(t, `{"error":{"message":"SAFETY"},"finishReason":"PROHIBITED_CONTENT"}`, text.String())
 			assert.Equal(t, []string{tc.want}, finishes)
 			assert.Contains(t, lines[len(lines)-2], `"total_tokens":11`)
 

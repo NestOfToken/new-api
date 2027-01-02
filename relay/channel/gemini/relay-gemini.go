@@ -309,43 +309,46 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 	return relayconvert.StreamResponseGeminiChat2OpenAI(geminiResponse)
 }
 
-// SAFETY is a failed request. Other finish reasons keep their wire mapping.
-func chatFinishReason(upstream *string, mapped string) string {
-	if upstream != nil && *upstream == "PROHIBITED_CONTENT" {
-		return *upstream
+func geminiSafetyReason(value string) string {
+	value = strings.TrimSpace(value)
+	for _, reason := range []string{"SAFETY", "PROHIBITED_CONTENT"} {
+		if strings.EqualFold(value, reason) {
+			return reason
+		}
 	}
-	return mapped
+	return ""
 }
 
 // Gemini proxies can send an error envelope inside an HTTP 200 generation.
 // Inspect only protocol fields. Text in a candidate (including tool output)
 // must never be able to turn a successful generation into a free request.
 func geminiSafetyError(c *gin.Context, info *relaycommon.RelayInfo, data []byte, response *dto.GeminiChatResponse) *types.NewAPIError {
-	blocked := false
-	if feedback := response.PromptFeedback; feedback != nil && feedback.BlockReason != nil {
-		blocked = strings.EqualFold(*feedback.BlockReason, "SAFETY")
-	}
-	for _, candidate := range response.Candidates {
-		if candidate.FinishReason != nil && strings.EqualFold(*candidate.FinishReason, "SAFETY") {
-			blocked = true
-			break
-		}
-	}
+	var reason string
 	if envelope := ojson.GetBytes(data, "error"); envelope.IsObject() {
 		for _, field := range []string{"message", "code", "status", "reason"} {
-			if strings.EqualFold(strings.TrimSpace(envelope.Get(field).Str), "SAFETY") {
-				blocked = true
+			if reason = geminiSafetyReason(envelope.Get(field).Str); reason != "" {
 				break
 			}
 		}
 	}
-	if !blocked {
+	if feedback := response.PromptFeedback; reason == "" && feedback != nil && feedback.BlockReason != nil {
+		reason = geminiSafetyReason(*feedback.BlockReason)
+	}
+	for _, candidate := range response.Candidates {
+		if reason != "" {
+			break
+		}
+		if candidate.FinishReason != nil {
+			reason = geminiSafetyReason(*candidate.FinishReason)
+		}
+	}
+	if reason == "" {
 		return nil
 	}
 	info.PerformanceBusinessRejection = true
-	common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_block_reason=SAFETY")
+	common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_block_reason="+reason)
 	return types.WithOpenAIError(types.OpenAIError{
-		Message: "SAFETY", Type: "upstream_error", Code: http.StatusBadRequest,
+		Message: reason, Type: "upstream_error", Code: http.StatusBadRequest,
 	}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 }
 
@@ -409,7 +412,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				continue
 			}
 			switch *candidate.FinishReason {
-			case "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
+			case "RECITATION", "BLOCKLIST", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
 				info.PerformanceBusinessRejection = true
 			}
 			info.StreamStatus.MarkCompleted()
@@ -494,9 +497,6 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 				hasUpstreamFinish = true
 				if upstreamNonStopReason == "" {
 					upstreamNonStopReason = *choice.FinishReason
-					if info.RelayFormat == types.RelayFormatOpenAI {
-						upstreamNonStopReason = chatFinishReason(geminiResponse.Candidates[choiceIdx].FinishReason, upstreamNonStopReason)
-					}
 				}
 				choice.FinishReason = nil
 			}
@@ -666,10 +666,6 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 
 	switch info.RelayFormat {
 	case types.RelayFormatOpenAI:
-		for i := range fullTextResponse.Choices {
-			choice := &fullTextResponse.Choices[i]
-			choice.FinishReason = chatFinishReason(geminiResponse.Candidates[i].FinishReason, choice.FinishReason)
-		}
 		responseBody, err = common.Marshal(fullTextResponse)
 		if err != nil {
 			return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
