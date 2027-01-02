@@ -124,7 +124,16 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 type StreamScannerOption func(*streamScannerConfig)
 
 type streamScannerConfig struct {
-	isFirstResponse func(data string) bool
+	isFirstResponse  func(data string) bool
+	forwardHeartbeat func() bool
+}
+
+// WithUpstreamHeartbeat relays SSE comments as a standard ping. Evaluate the
+// predicate in the data handler's goroutine, in wire order with data frames.
+func WithUpstreamHeartbeat(forward func() bool) StreamScannerOption {
+	return func(cfg *streamScannerConfig) {
+		cfg.forwardHeartbeat = forward
+	}
 }
 
 // WithFirstResponsePredicate delays info.SetFirstResponseTime until a
@@ -276,7 +285,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		})
 	}
 
-	dataChan := make(chan string, 10)
+	type streamItem struct {
+		data      string
+		heartbeat bool
+	}
+	dataChan := make(chan streamItem, 10)
 	sr := newStreamResult(info.StreamStatus)
 
 	wg.Add(1)
@@ -289,12 +302,20 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			stop()
 			wg.Done()
 		}()
-		for data := range dataChan {
+		for item := range dataChan {
 			sr.reset()
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
-				dataHandler(data, sr)
+				if item.heartbeat {
+					if cfg.forwardHeartbeat() && !requestContextDone(c) {
+						if err := PingData(c); err != nil {
+							sr.Error(err)
+						}
+					}
+					return
+				}
+				dataHandler(item.data, sr)
 			}()
 			if sr.IsStopped() {
 				return
@@ -332,7 +353,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			data, hasDataPrefix := strings.CutPrefix(data, "data:")
 			data = strings.TrimSpace(data)
-			if !hasDataPrefix && data != "[DONE]" {
+			heartbeat := !hasDataPrefix && cfg.forwardHeartbeat != nil && strings.HasPrefix(data, ":")
+			if heartbeat {
+				// Don't expose upstream comments or count them as response data.
+				data = ""
+			} else if !hasDataPrefix && data != "[DONE]" {
 				field, _, _ := strings.Cut(data, ":")
 				sseField := field == "" || field == "event" || field == "id" || field == "retry"
 				if info.ReceivedResponseCount == receivedBefore && !sseField && nonEventText.Len() < maxNonEventText {
@@ -342,26 +367,23 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					nonEventText.WriteString(data[:min(len(data), maxNonEventText-nonEventText.Len())])
 				}
 				continue
-			}
-			if data == "" {
+			} else if data == "" {
 				continue
-			}
-			if data != "[DONE]" {
+			} else if data == "[DONE]" {
+				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+				logger.LogDebug(c, "received [DONE], stopping scanner")
+				return
+			} else {
 				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
 					info.SetFirstResponseTime()
 				}
 				info.ReceivedResponseCount++
-
-				select {
-				case dataChan <- data:
-				case <-ctx.Done():
-					return
-				case <-stopChan:
-					return
-				}
-			} else {
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
-				logger.LogDebug(c, "received [DONE], stopping scanner")
+			}
+			select {
+			case dataChan <- streamItem{data: data, heartbeat: heartbeat}:
+			case <-ctx.Done():
+				return
+			case <-stopChan:
 				return
 			}
 		}

@@ -1268,6 +1268,66 @@ func TestGeminiChatFinishReasonOnWire(t *testing.T) {
 	}
 }
 
+type heartbeatRecorder struct {
+	*httptest.ResponseRecorder
+	pings []string
+}
+
+func (w *heartbeatRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	if body := w.Body.String(); strings.HasSuffix(body, ": PING\n\n") {
+		w.pings = append(w.pings, body)
+	}
+}
+
+func TestGeminiChatHeartbeatsWhileWaitingForUsage(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+
+	const text = "data: " + `{"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}` + "\n\n"
+	const finish = "data: " + `{"candidates":[{"finishReason":"STOP"}]}` + "\n\n"
+	const usage = "data: " + `{"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2,"totalTokenCount":11}}` + "\n\n"
+	for _, tc := range []struct {
+		name, tail                string
+		includeUsage, disablePing bool
+		wantPings                 int
+	}{
+		{"late usage", finish + ": keep-alive\r\n\r\n: PING\n\n" + usage, true, false, 2},
+		{"usage already received", usage + finish + ": ping\n\n", true, false, 0},
+		{"usage not requested", finish + ": ping\n\n" + usage, false, false, 1},
+		{"pings disabled", finish + ": ping\n\n" + usage, true, true, 0},
+		{"no heartbeat", finish + usage, true, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &heartbeatRecorder{ResponseRecorder: httptest.NewRecorder()}
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat: types.RelayFormatOpenAI, IsStream: true, ShouldIncludeUsage: tc.includeUsage, DisablePing: tc.disablePing,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-4-argon"},
+			}
+			body := ": first\n\n" + text + ": during text\n\n" + tc.tail + ": after usage\n\ndata: [DONE]\n\n"
+			got, apiErr := GeminiChatStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(body)), StatusCode: 200})
+			require.Nil(t, apiErr)
+			require.NotNil(t, got)
+			assert.Equal(t, 11, got.TotalTokens)
+			assert.EqualValues(t, 3, info.ReceivedResponseCount)
+			assert.Len(t, w.pings, tc.wantPings)
+			for _, flushed := range w.pings {
+				assert.Contains(t, flushed, `"finish_reason":"stop"`)
+				assert.NotContains(t, flushed, `"total_tokens"`)
+			}
+			wire := w.Body.String()
+			assert.Equal(t, tc.wantPings, strings.Count(wire, ": PING\n\n"))
+			assert.NotContains(t, wire, "keep-alive")
+			assert.Equal(t, tc.includeUsage, strings.Contains(wire, `"total_tokens":11`))
+			assert.Equal(t, 1, strings.Count(wire, `"finish_reason":"stop"`))
+			assert.True(t, strings.HasSuffix(wire, "data: [DONE]\n\n"))
+		})
+	}
+}
+
 func TestGeminiChatStreamEstimateMatchesSettlement(t *testing.T) {
 	old := constant.StreamingTimeout
 	constant.StreamingTimeout = 30

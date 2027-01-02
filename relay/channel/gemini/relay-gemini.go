@@ -346,6 +346,14 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var grounding geminiGroundingCounter
 	responseText := strings.Builder{}
 
+	var opts []helper.StreamScannerOption
+	if info.RelayFormat == types.RelayFormatOpenAI && !info.DisablePing {
+		// A candidate can finish before its usage-only frame. Relay upstream
+		// keepalives during that gap without enabling periodic gateway pings.
+		opts = append(opts, helper.WithUpstreamHeartbeat(func() bool {
+			return accumulatedUsageMetadata == nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)
+		}))
+	}
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var geminiResponse dto.GeminiChatResponse
 		if err := decodeGeminiGeneration(common.StringToByteSlice(data), &geminiResponse); err != nil {
@@ -391,7 +399,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			streamErr = errors.New("Gemini stream callback stopped")
 			sr.Stop(streamErr)
 		}
-	})
+	}, opts...)
 	info.StreamStatus.RequireTerminal()
 
 	var usage *dto.Usage
