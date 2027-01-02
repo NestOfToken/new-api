@@ -210,7 +210,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer}
+	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer, capture: logger.NewSSECapture(c, "downstream")}
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {

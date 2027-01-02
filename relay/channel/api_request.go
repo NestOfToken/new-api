@@ -596,6 +596,10 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		c.Set(common2.UpstreamRequestIdKey, upID)
 	}
 
+	if mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";"); strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream") {
+		logger.CaptureUpstreamSSE(c, resp)
+	}
+
 	// The transport closes req.Body once it has written it. Closing it here
 	// would abort a body still being written after an early response and
 	// make the transport drop the connection that carries the response.

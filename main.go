@@ -277,6 +277,7 @@ func main() {
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()
 	}
+	logger.CloseSSELog()
 	common.SysLog(common.LogText("server exited"))
 }
 

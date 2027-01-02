@@ -102,17 +102,26 @@ func (b *StreamWriteBudget) Deadline(now time.Time, n int) time.Time {
 // recorders) are silently ignored.
 type streamResponseWriter struct {
 	gin.ResponseWriter
-	budget StreamWriteBudget
+	budget  StreamWriteBudget
+	capture *logger.SSECapture
 }
 
 func (w *streamResponseWriter) Write(p []byte) (int, error) {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(w.budget.Deadline(time.Now(), len(p)))
-	return w.ResponseWriter.Write(p)
+	n, err := w.ResponseWriter.Write(p)
+	if w.capture != nil {
+		w.capture.Observe(string(p[:n]))
+	}
+	return n, err
 }
 
 func (w *streamResponseWriter) WriteString(s string) (int, error) {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(w.budget.Deadline(time.Now(), len(s)))
-	return w.ResponseWriter.WriteString(s)
+	n, err := w.ResponseWriter.WriteString(s)
+	if w.capture != nil {
+		w.capture.Observe(s[:n])
+	}
+	return n, err
 }
 
 // Unwrap lets http.ResponseController reach the connection.
@@ -166,6 +175,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	// 无条件新建 StreamStatus
 	info.StreamStatus = relaycommon.NewStreamStatus()
+	// Some proxies omit the SSE MIME type. The capture ignores non-event lines.
+	logger.CaptureUpstreamSSE(c, resp)
+
 	// Text the upstream sends outside SSE events before its first event, such
 	// as a JSON error body returned with status 200, explains a stream that
 	// never produces one. Only the scanner goroutine writes it, and it is read
